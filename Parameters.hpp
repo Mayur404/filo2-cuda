@@ -26,6 +26,17 @@
 #define DEFAULT_SEED (0)
 #define DEFAULT_SA_INIT_FACTOR (0.1)
 #define DEFAULT_SA_FINAL_FACTOR (0.01)
+#define DEFAULT_DECOMP (1)
+#define DEFAULT_THREADS (0)
+#define DEFAULT_DECOMP_SIZE (0)
+#define DEFAULT_DECOMP_ROUNDS (0)
+#define DEFAULT_DECOMP_ROUTEMIN (8)
+#define DEFAULT_TIME_LIMIT (0.0)
+#define DEFAULT_GPU (1)
+#define DEFAULT_GPU_SHARE (0.35)
+#define DEFAULT_ROUTEMIN_SHARE (0.30)
+#define DEFAULT_GPU_TEMPERATURE (0.05)
+#define DEFAULT_REPLICAS (0)
 
 // Tokens.
 #define TOKEN_OUTPATH ("--outpath")
@@ -47,6 +58,24 @@
 #define TOKEN_HELP ("--help")
 #define TOKEN_SA_INIT_FACTOR ("--sa-initial-factor")
 #define TOKEN_SA_FINAL_FACTOR ("--sa-final-factor")
+// Parallel decomposed CoreOpt (see opt/Decomposition.hpp). --decomp 0 runs the original sequential CoreOpt.
+#define TOKEN_DECOMP ("--decomp")
+#define TOKEN_THREADS ("--threads")
+#define TOKEN_DECOMP_SIZE ("--decomp-size")
+#define TOKEN_DECOMP_ROUNDS ("--decomp-rounds")
+#define TOKEN_DECOMP_ROUTEMIN ("--decomp-routemin")
+// Wall-clock limit in seconds for the whole run (decomposed mode); overrides --coreopt-iterations.
+#define TOKEN_TIME_LIMIT ("--time-limit")
+// Use the GPU (CUDA builds) for the k-NN queries of the decomposed pipeline (1) or the CPU grids only (0).
+#define TOKEN_GPU ("--gpu")
+// Share of the customers optimized by the GPU SISR in every CoreOpt round (CUDA builds; 0 = CPU only).
+#define TOKEN_GPU_SHARE ("--gpu-share")
+// Share of the time limit available to the (decomposed) RouteMin phase.
+#define TOKEN_ROUTEMIN_SHARE ("--routemin-share")
+// Initial temperature of the GPU SISR relative to the mean arc cost.
+#define TOKEN_GPU_TEMPERATURE ("--gpu-temperature")
+// Independent CoreOpt replicas per sub-problem (0 = automatic: threads / sub-problems).
+#define TOKEN_REPLICAS ("--replicas")
 
 
 class Parameters {
@@ -55,8 +84,13 @@ public:
     explicit Parameters(int argc, char* argv[]) {
 
         if (argc == 1) {
-            std::cout << "Missing input instance.\n\n";
+            std::cout << "Missing input instance. Try --help.\n\n";
             exit(EXIT_FAILURE);
+        }
+
+        if (std::string(argv[1]) == TOKEN_HELP) {
+            print_help();
+            exit(EXIT_SUCCESS);
         }
 
         instance_path = std::string(argv[1]);
@@ -133,6 +167,71 @@ public:
     inline int get_neighbors_num() const {
         return neighbors_num;
     }
+    inline bool get_decomp() const {
+        return decomp != 0;
+    }
+    inline int get_threads() const {
+        return threads;
+    }
+    inline int get_decomp_size() const {
+        return decomp_size;
+    }
+    inline int get_decomp_rounds() const {
+        return decomp_rounds;
+    }
+    inline double get_time_limit() const {
+        return time_limit;
+    }
+    inline bool get_gpu() const {
+        return gpu != 0;
+    }
+    inline int get_replicas() const {
+        return replicas;
+    }
+    inline double get_gpu_share() const {
+        return gpu_share;
+    }
+    inline double get_gpu_temperature() const {
+        return gpu_temperature;
+    }
+    inline double get_routemin_share() const {
+        return routemin_share;
+    }
+    // Maximum number of decomposed ROUTEMIN passes (0 = original sequential ROUTEMIN).
+    inline int get_decomp_routemin() const {
+        return decomp_routemin;
+    }
+
+    static void print_help() {
+        std::cout << "Usage: filo2 INSTANCE.vrp [options]\n\n"
+                     "Main options\n"
+                     "  --time-limit S          wall-clock limit for the whole run in seconds (decomposed mode); replaces\n"
+                     "                          --coreopt-iterations\n"
+                     "  --threads T             worker threads (default: all hardware threads)\n"
+                     "  --gpu 0|1               GPU k-NN engine and GPU SISR in CUDA builds (default 1)\n"
+                     "  --gpu-share F           share of the customers given to the GPU SISR in every CoreOpt round\n"
+                     "                          (default 0.35; 0 = CPU only)\n"
+                     "  --gpu-temperature F     initial GPU SISR temperature / mean arc cost (default 0.05)\n"
+                     "  --routemin-share F      share of the time limit for RouteMin (default 0.30)\n"
+                     "  --seed N                random seed (default 0)\n"
+                     "  --outpath DIR           output directory (default ./)\n"
+#ifndef TIMELIMIT
+                     "  --coreopt-iterations N  global-equivalent CoreOpt iterations when no time limit is given (default 100000)\n"
+#endif
+                     "\nDecomposition (parallel pipeline)\n"
+                     "  --decomp 0|1            1: regional Clarke & Wright + decomposed RouteMin + decomposed CoreOpt (default);\n"
+                     "                          0: original sequential FILO2 pipeline\n"
+                     "  --decomp-size N         customers per sub-problem (0 = automatic)\n"
+                     "  --decomp-rounds N       CoreOpt rounds in iteration mode (0 = automatic)\n"
+                     "  --decomp-routemin N     max decomposed RouteMin passes (0 = original sequential RouteMin)\n"
+                     "  --replicas N            independent CoreOpt replicas per sub-problem (0 = automatic: threads /\n"
+                     "                          sub-problems); in iteration mode results do not depend on --threads for a\n"
+                     "                          fixed --replicas\n"
+                     "\nFILO2 parameters\n"
+                     "  --neighbors-num N, --granular-neighbors N, --cache N, --routemin-iterations N,\n"
+                     "  --granular-gamma-base X, --granular-delta X, --shaking-lower-bound X, --shaking-upper-bound X,\n"
+                     "  --tolerance X, --sa-initial-factor X, --sa-final-factor X (see Parameters.hpp for defaults)\n";
+    }
 
     void set(const std::string& key, const std::string& value) {
 
@@ -172,6 +271,28 @@ public:
             sa_final_factor = std::stof(value);
         } else if (key == TOKEN_NEIGHBORS_NUM) {
             neighbors_num = std::stoi(value);
+        } else if (key == TOKEN_DECOMP) {
+            decomp = std::stoi(value);
+        } else if (key == TOKEN_THREADS) {
+            threads = std::stoi(value);
+        } else if (key == TOKEN_DECOMP_SIZE) {
+            decomp_size = std::stoi(value);
+        } else if (key == TOKEN_DECOMP_ROUNDS) {
+            decomp_rounds = std::stoi(value);
+        } else if (key == TOKEN_DECOMP_ROUTEMIN) {
+            decomp_routemin = std::stoi(value);
+        } else if (key == TOKEN_TIME_LIMIT) {
+            time_limit = std::stod(value);
+        } else if (key == TOKEN_GPU) {
+            gpu = std::stoi(value);
+        } else if (key == TOKEN_GPU_SHARE) {
+            gpu_share = std::stod(value);
+        } else if (key == TOKEN_ROUTEMIN_SHARE) {
+            routemin_share = std::stod(value);
+        } else if (key == TOKEN_GPU_TEMPERATURE) {
+            gpu_temperature = std::stod(value);
+        } else if (key == TOKEN_REPLICAS) {
+            replicas = std::stoi(value);
         } else {
             std::cout << "Error: unknown argument '" << key << "'. Try --help for more information.\n";
             exit(EXIT_SUCCESS);
@@ -200,6 +321,17 @@ private:
     double sa_initial_factor = DEFAULT_SA_INIT_FACTOR;
     double sa_final_factor = DEFAULT_SA_FINAL_FACTOR;
     int neighbors_num = DEFAULT_NEIGHBORS_NUM;
+    int decomp = DEFAULT_DECOMP;
+    int threads = DEFAULT_THREADS;
+    int decomp_size = DEFAULT_DECOMP_SIZE;
+    int decomp_rounds = DEFAULT_DECOMP_ROUNDS;
+    int decomp_routemin = DEFAULT_DECOMP_ROUTEMIN;
+    double time_limit = DEFAULT_TIME_LIMIT;
+    int gpu = DEFAULT_GPU;
+    int replicas = DEFAULT_REPLICAS;
+    double gpu_share = DEFAULT_GPU_SHARE;
+    double gpu_temperature = DEFAULT_GPU_TEMPERATURE;
+    double routemin_share = DEFAULT_ROUTEMIN_SHARE;
 };
 
 

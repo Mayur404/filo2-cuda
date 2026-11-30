@@ -153,35 +153,35 @@ namespace cobra {
             return scanner.next_token(token, sizeof(token)) && std::strcmp(token, ":") == 0;
         };
 
-        if (!expect("NAME") || !expect_colon() || !scanner.next_token(token, sizeof(token))) {
-            return std::nullopt;
-        }
-        scanner.skip_line();
-        if (!expect("COMMENT") || !expect_colon()) return std::nullopt;
-        scanner.skip_line();
-        if (!expect("TYPE") || !expect_colon()) return std::nullopt;
-        scanner.skip_line();
-
+        // Header: "KEY : value" (or "KEY: value") lines in any order until NODE_COORD_SECTION. Only DIMENSION and CAPACITY
+        // are required; NAME, COMMENT, TYPE, EDGE_WEIGHT_TYPE and any other key are skipped.
         int matrix_size = 0;
-        if (!expect("DIMENSION") || !expect_colon() || !scanner.next_int(&matrix_size) || matrix_size <= 0) {
-            return std::nullopt;
+        bool have_dimension = false, have_capacity = false;
+        for (;;) {
+            if (!scanner.next_token(token, sizeof(token))) return std::nullopt;
+            if (std::strcmp(token, "NODE_COORD_SECTION") == 0) {
+                scanner.skip_line();
+                break;
+            }
+            std::size_t length = std::strlen(token);
+            const bool colon_attached = length > 0 && token[length - 1] == ':';
+            if (colon_attached) token[--length] = '\0';
+            const bool is_dimension = std::strcmp(token, "DIMENSION") == 0;
+            const bool is_capacity = std::strcmp(token, "CAPACITY") == 0;
+            if (!colon_attached && !expect_colon()) return std::nullopt;
+            if (is_dimension) {
+                if (!scanner.next_int(&matrix_size) || matrix_size <= 0) return std::nullopt;
+                have_dimension = true;
+            } else if (is_capacity) {
+                if (!scanner.next_int(&data.vehicle_capacity)) return std::nullopt;
+                have_capacity = true;
+            }
+            scanner.skip_line();
         }
-        scanner.skip_line();
-        if (!expect("EDGE_WEIGHT_TYPE") || !expect_colon() || !scanner.next_token(token, sizeof(token))) {
-            return std::nullopt;
-        }
-        scanner.skip_line();
-
-        if (!expect("CAPACITY") || !expect_colon() || !scanner.next_int(&data.vehicle_capacity)) {
-            return std::nullopt;
-        }
-        scanner.skip_line();
+        if (!have_dimension || !have_capacity) return std::nullopt;
 
         data.xcoords.resize(static_cast<std::size_t>(matrix_size));
         data.ycoords.resize(static_cast<std::size_t>(matrix_size));
-
-        if (!expect("NODE_COORD_SECTION")) return std::nullopt;
-        scanner.skip_line();
 
         int vertex_index = 0;
         for (int i = 0; i < matrix_size; ++i) {

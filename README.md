@@ -1,133 +1,202 @@
-# FILO2 with parallel CPU and CUDA preprocessing
+# FILO2-D: parallel, GPU-assisted decomposition of FILO2 for very large CVRPs
 
-This repository extends [FILO2](https://github.com/acco93/filo2), a capacitated vehicle routing problem (CVRP) solver, with two ways to accelerate nearest-neighbor preprocessing:
+This repository extends [FILO2](https://github.com/acco93/filo2), a state-of-the-art heuristic for the capacitated vehicle
+routing problem (CVRP) with up to a million customers. FILO2's improvement phase runs on one thread. Each of its
+iterations changes only a small, localized part of the solution, so distant regions of a large instance interact very
+little. FILO2-D exploits this. It splits the solution into compact groups of routes and optimizes all groups at once on
+the CPU threads. A GPU engine computes the neighbor lists that every group needs.
 
-- **OpenMP CPU build:** runs independent queries against the original `KDTree` on multiple CPU threads. This is the option to use when the solution must match the original FILO2 run.
-- **CUDA build:** uses a GPU uniform-grid nearest-neighbor implementation, plus CPU work in other preprocessing stages. It is faster in the measurements below, but can produce a different valid solution when distance ties change neighbor ordering.
+The goal is a better solution in less time: on the largest instance (1,000,000 customers) a complete run, including
+reading the file, fits in one minute.
 
-The route minimization and CoreOpt search rules are retained. The solver is a heuristic, so a different neighbor order can change the route merges and the final objective even with the same seed. Exact output equality is an observed result for the tested CPU runs below, not a claim for every compiler, platform, or instance.
+The whole solver is also available as **one self-contained CUDA file**, [`cudacvrp/cudacvrp.cu`](cudacvrp/), generated
+from these sources (see [Single-file solver](#single-file-solver)). The original sequential FILO2 pipeline is still
+available with `--decomp 0`.
 
-## Measured results
+## How it works
 
-The following runs were made on one Windows 11 machine with an AMD Ryzen 7 7735HS (8 cores, 16 logical threads) and an NVIDIA GeForce RTX 4070 Laptop GPU. All three executables used the same local instance files, `--neighbors-num 1500`, `--coreopt-iterations 5000`, and `--seed 0`. The OpenMP build used `OMP_NUM_THREADS=16`. Times are the solver's printed whole-second measurements from one run per build and instance; they are not averages or external wall-clock timings.
+```
+instance ─► regional Clarke & Wright ─► decomposed RouteMin ─► decomposed CoreOpt (rounds) ─► solution
+                 (CPU threads, GPU k-NN)     (CPU threads, GPU k-NN)    (CPU threads, GPU k-NN every round)
+```
 
-The original executable came from the adjacent `filo2` folder. Both accelerated executables came from this repository. The instance dimensions below are the `DIMENSION` fields in the `.vrp` files, including the depot.
+1. **Partitioning.** Groups of about `n/32` customers (2,000–20,000, at least 20 routes) are formed by recursive
+   bisection of route centroids. The bisection frame is rotated by a random angle in every round, so the group
+   boundaries move between rounds.
+2. **Regional Clarke & Wright.** The savings algorithm runs independently and in parallel in compact regions of
+   customers. Each region uses its own nearest-neighbor lists, its own sort and its own greedy merges. No global
+   neighbor lists and no global sort are needed.
+3. **Decomposed RouteMin.** FILO2's route-minimization heuristic runs in every group with the group's own bin-packing
+   bound. With `--time-limit`, each group gets a time slice proportional to its size, and RouteMin uses at most 30% of
+   the limit.
+4. **Decomposed CoreOpt.** Each round runs FILO2's CoreOpt (ruin & recreate, then local search over 23 move
+   operators, under simulated annealing) on every group concurrently. The annealing temperature follows one global
+   schedule across rounds. FILO2's per-customer adaptive state (sparsification `gamma`, shaking intensity `omega`) is
+   carried from round to round. A group's result is written back only if it is no worse, so the total cost never
+   increases during CoreOpt. With `--time-limit`, every task of a round gets a *time slice* proportional to its group's
+   size, and its annealing temperature follows its own elapsed time. Every task therefore ends with its round, even
+   though iterations cost much more in dense cities than in the countryside. FILO2's sparsification budget is
+   extrapolated from each task's measured speed, and a hard deadline ends the phase.
+5. **Small instances.** When there are fewer groups than threads, every group is optimized by several independent
+   replicas with different seeds, and the best replica wins at each round.
 
-| Instance | Dimension | Build | Preprocessing | Total | Total speedup vs original | Best objective | Routes |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Abruzzo | 250,000 | Original CPU | 57 s | 76 s | 1.00× | 315,504,793 | 2,525 |
-| Abruzzo | 250,000 | OpenMP CPU | 5 s | 22 s | 3.45× | 315,504,793 | 2,525 |
-| Abruzzo | 250,000 | CUDA | 3 s | 19 s | 4.00× | 314,800,751 | 2,519 |
-| Campania | 500,000 | Original CPU | 124 s | 148 s | 1.00× | 398,952,768 | 5,064 |
-| Campania | 500,000 | OpenMP CPU | 13 s | 35 s | 4.23× | 398,952,768 | 5,064 |
-| Campania | 500,000 | CUDA | 7 s | 30 s | 4.93× | 399,196,947 | 5,062 |
-| Lazio | 1,000,000 | Original CPU | 258 s | 300 s | 1.00× | 3,164,137,956 | 40,154 |
-| Lazio | 1,000,000 | OpenMP CPU | 27 s | 52 s | 5.77× | 3,164,137,956 | 40,154 |
-| Lazio | 1,000,000 | CUDA | 16 s | 41 s | 7.32× | 3,165,547,931 | 40,162 |
+### Where the GPU is used
 
-For Lazio, the printed stage timings show where the 300-to-52-second CPU
-reduction comes from:
+`cuda/CudaGroupKnn.cu` keeps the coordinates on the device for the whole run. At every round it answers, for all
+customers at once, *"which are my k nearest neighbors inside my current group (plus the depot)?"*:
 
-| Stage | Original CPU | OpenMP CPU | CUDA |
-| --- | ---: | ---: | ---: |
-| Instance preprocessing (including neighbors) | 258 s | 27 s | 16 s |
-| Clarke–Wright initial solution | 11 s | 8 s | 8 s |
-| Move-generator setup | 7 s | 3 s | 3 s |
-| Greedy route bound | 10,745 ms | 55 ms | 55 ms |
-| RouteMin | 4 s | 4 s | 4 s |
-| Entire run | 300 s | 52 s | 41 s |
+* only the group of every customer is uploaded (4 MB for 1M customers);
+* one uniform grid is built **per group**, on the device. Real instances are strongly clustered, so one grid over the
+  whole plane would overload the cells of dense cities. Cell keys are computed in a kernel, sorted with CUB radix sort,
+  and cell offsets are found by binary search;
+* one thread per customer walks rings of its group's grid. For k ≤ 32 the best-k list lives in registers (fully
+  unrolled insertion); larger k uses local memory;
+* results are exact, including ties (the CPU grid gives the same lists; see `tests/cuda_group_knn_test.cu`).
 
-These are whole-second stage prints (except the bound); they need not add up
-exactly to the total. Most of the CPU reduction is in independent neighbor
-queries. The route-bound reduction comes from the existing segment-tree
-implementation, and some other preprocessing also changed. **The total
-speedup is for this repository as a whole, not an isolated OpenMP-only
-experiment.** CoreOpt search itself was not parallelized.
+The engine produces the short neighbor lists of every sub-problem (k = 26) at each RouteMin and CoreOpt round, and the
+k = 101 lists of regional Clarke & Wright. In time-limited runs the per-round query runs in the background while the CPU
+threads start working. Tasks that start before its result arrives build their lists with the CPU grid, so the GPU work
+costs no wall time. In iteration mode the query is synchronous, which keeps results deterministic. Without a GPU, or with
+`--gpu 0`, exact CPU grids (`knn/PointGrid.hpp`) are used instead. The long (k = 1500) lists used by ruin & recreate are
+built lazily on the CPU, only for the customers that an iteration actually touches.
 
-The original and OpenMP `.vrp.sol` files are **byte-for-byte identical** for Abruzzo, Campania, and Lazio. Their SHA-256 hashes match for each instance. Matching objective values alone would be weaker evidence because distinct routes can have the same cost. CUDA's solution file differs for all three: its objective is lower on Abruzzo and higher on Campania and Lazio. All objectives above are those printed by the corresponding solver run; this table does not claim that one build always finds a better solution.
+The original global GPU k-NN (`cuda/CudaGridKnn.cu`) is still used by the sequential pipeline (`--decomp 0`).
 
-| Instance | SHA-256 of original and OpenMP solution file |
-| --- | --- |
-| Abruzzo | `A0AEAB82C245144CB62424C38C8308CE009C0A81E3EEDFD8BF3B873F426A2AA5` |
-| Campania | `E62D7553FF505DE676E1F90A7A29BCC5B21D1E031D0A7D7FF47F2239FD8D42C9` |
-| Lazio | `58774F75930C79DAB89A397DD95257CE36BE43B2AEFAADA79C8CA4950C9E2785` |
+## Results
 
-### Earlier Lazio scaling measurements
+Final benchmark of the single-file build `cudacvrp/cudacvrp.cu`: one run per instance (seed 0), `--time-limit 60`. AMD
+Ryzen 7 7735HS (8 cores, 16 threads), NVIDIA GeForce RTX 4070 Laptop GPU, Windows 11. All 40 solutions were valid, and
+every run finished in 58–59 s. Full per-instance tables: [`cudacvrp/RESULTS.md`](cudacvrp/RESULTS.md).
 
-The previous committed README recorded the following measurements on the same hardware, before the current savings-construction and CUDA-copy changes. They were measured at the time of that commit and are preserved here as historical results. Do not combine these timings with the current table to calculate a single speedup. That README reported one solution objective per row; it did not report separate CPU and CUDA objectives.
+| Instance set | Size (customers) | Lower cost than FILO2 short runs (100k iterations) | Lower cost than FILO2 long runs (1M iterations) |
+|---|---:|---:|---:|
+| I (Italy), 20 instances | 20,000 – 1,000,000 | **19 / 20** (FILO2: 146–600 s each) | 3 / 20 (FILO2: 1,900–8,000 s each) |
+| B (Belgium), 10 instances | 3,000 – 30,000 | **8 / 10** (98–153 s) | 0 / 10 (990–2,040 s) |
+| X, 10 largest | 819 – 1,000 | **10 / 10** (66–104 s) | 1 / 10 (690–1,064 s) |
 
-| Neighbors (`k`) | Original preprocessing | CUDA preprocessing | Original total | CUDA total | Reported objective (routes) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 50 | 14 s | 1 s | 45 s | 21 s | 3,228,495,464 (40,771) |
-| 100 | 22 s | 1 s | 55 s | 24 s | 3,192,659,758 (40,434) |
-| 250 | 47 s | 2 s | 83 s | 30 s | 3,179,521,210 (40,298) |
-| 500 | 88 s | 4 s | 126 s | 32 s | 3,174,678,736 (40,254) |
-| 1,500 | 264 s | 18 s | 311 s | 47 s | 3,165,547,931 (40,162) |
+FILO2's numbers are the means over 10 seeds published by its authors, measured on their machine.
 
-## What changed from original FILO2
+* Lazio (1,000,000 customers): 3,152.3 M in 58.3 s, against 3,157.8 M for FILO2's short runs (532 s) and 3,149.8 M for its
+  long runs (3,938 s). The gap to the best-known solution is 0.22%.
+* Better than FILO2's *long* runs in one minute: Puglia (−0.015%), Sicilia (−0.15%), Sardegna (−0.09%) and X-n957-k87
+  (−0.02%).
+* Losses against the short runs: Friuli-Venezia-Giulia (+0.05%), Leuven1 (+0.03%), Leuven2 (+0.17%).
+* These are single-seed runs; several seeds would be needed to make statistical claims.
 
-The original solver uses one CPU `KDTree` query per vertex. In the CPU build here, OpenMP assigns those independent queries to threads; each query still calls the original `KDTree::GetNearestNeighbors`. This keeps the tree's ordering of equal-distance neighbors. `OMP_NUM_THREADS` controls the thread count. With OpenMP unavailable, the same loop runs sequentially.
+## Single-file solver
 
-Other preprocessing changes shared by the CPU and CUDA builds:
+[`cudacvrp/cudacvrp.cu`](cudacvrp/) contains the whole solver (about 16,000 lines, 66 sections with a table of
+contents). It is generated by `python tools/amalgamate.py`, and for the same options its output is byte-identical to the
+multi-file build. [`cudacvrp/sisr_cvrp.cu`](cudacvrp/) is a separate, compact (about 1,400 lines) solver written from
+scratch. It uses the same decomposition and GPU k-NN with a SISR improvement engine, and on the largest instances it is
+about 0.5% worse. See [`cudacvrp/README.md`](cudacvrp/README.md).
 
-1. Clarke–Wright savings are counted per customer and written in parallel into disjoint ranges. The original `std::sort` comparison and serial sort remain, so equal-valued savings retain the same processing order observed in the parity runs. Route merging itself remains sequential.
-2. Move-generator setup reserves storage in advance, caches each vertex's neighbor cutoff cost, and computes those independent cutoff costs in parallel. Arc insertion still follows the original order.
-3. The greedy route-count bound uses the segment-tree implementation in `opt/bpp.hpp` instead of the original linear search. This change predates the current OpenMP work. The tested CPU results above match the original solution files despite this different implementation of the bound.
-
-The CUDA build additionally replaces the CPU `KDTree` query loop with `cuda/CudaGridKnn.cu`. It searches a spatial grid on the GPU, processes queries in batches, copies neighbor IDs into pinned host memory when available, and overlaps a batch transfer with CPU scattering of the preceding batch. It falls back to a synchronous copy if a second pinned buffer cannot be allocated. OpenMP also distributes independent host-side output-row work. If CUDA is unavailable at runtime, the solver falls back to the CPU `KDTree` path.
-
-The CUDA grid resolves exact distance ties by vertex ID. The original `KDTree` can order tied candidates by its traversal and heap behavior. Even if two neighbor lists contain the same vertices, a different order can change Clarke–Wright and later heuristic decisions. The side-by-side unit test covers its test cases; it is not a proof of identical neighbor lists on every instance. **Use the OpenMP CPU build when exact original output is required.**
+```powershell
+cmake --build build-cuda --config Release --target cudacvrp
+.\build-cuda\Release\cudacvrp.exe instances/I/Lazio.vrp --time-limit 60
+```
 
 ## Build
 
-Requirements: CMake 3.22 or newer, a C++17 compiler, and optional OpenMP support for CPU parallelism. The CUDA build additionally needs an NVIDIA GPU and a compatible CUDA toolkit. CUDA is opt-in: the CPU build does not require the toolkit.
+Requirements: CMake ≥ 3.22, a C++17 compiler, optional OpenMP. For the GPU build: an NVIDIA GPU and the CUDA toolkit
+(CUB ships with it).
 
-From PowerShell in the `filo2-cuda` directory:
+### Recommended on Windows: GCC solver + CUDA engine DLL
+
+On Windows nvcc only works with MSVC, but GCC builds noticeably faster local-search code for this solver (about 1/3 more
+CoreOpt iterations per second on Lazio). The CUDA engine therefore also ships as a shared library with a plain C interface
+(`filo2_cuda.dll`, see `cuda/CudaGroupKnnApi.h`). A GCC-built solver loads it at run time and falls back to CPU grids
+when it is missing or no GPU is available. `build.ps1` builds both parts (requires Visual Studio, the CUDA toolkit and
+MSYS2 UCRT64 GCC):
 
 ```powershell
-# CPU build with original KDTree neighbor ordering.
-cmake -S . -B build-cpu-parity -DFILO2_USE_CUDA=OFF -DBUILD_TESTING=ON
-cmake --build build-cpu-parity --config Release --parallel 8
+powershell -ExecutionPolicy Bypass -File build.ps1 -CudaArch 89
+.\build-gcc\filo2.exe instances/I/Lazio.vrp --time-limit 60
+```
 
-# CUDA build. Architecture 89 is for the benchmark machine's RTX 4070;
-# set CMAKE_CUDA_ARCHITECTURES for your own GPU.
+The library is looked up next to the executable, or at the path in the `FILO2_CUDA_LIBRARY` environment variable. On
+Linux the regular CUDA build (GCC host compiler) links the engine directly.
+
+### Single-compiler builds
+
+```powershell
+# GPU build (set CMAKE_CUDA_ARCHITECTURES for your GPU; 89 = RTX 40xx)
 cmake -S . -B build-cuda -DFILO2_USE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DBUILD_TESTING=ON
 cmake --build build-cuda --config Release --parallel 8
+
+# CPU-only build (any C++17 compiler; on Linux/MinGW GCC is used with -O3 -march=native)
+cmake -S . -B build-cpu -DFILO2_USE_CUDA=OFF -DBUILD_TESTING=ON
+cmake --build build-cpu --config Release --parallel 8
 ```
 
-On Linux, use the same CMake commands and run `build-cpu-parity/filo2` or `build-cuda/filo2` rather than the Windows `Release\filo2.exe` paths. OpenMP is detected by CMake; if it is unavailable, the build remains usable but CPU preprocessing is sequential.
+On Windows the executable is `build-cuda/Release/filo2.exe`; with single-configuration generators (Ninja, Makefiles)
+it is `build-*/filo2`.
 
-## Reproduce the comparison
-
-Place the benchmark instances under `instances/I/`. The user-facing commands below use the same seed and parameters as the measured table. Run each solver separately so its performance is not affected by another solver process. Replace `Lazio` with `Abruzzo` or `Campania` to reproduce the other rows.
+## Run
 
 ```powershell
-$env:OMP_NUM_THREADS = "16"
+# Whole run within 60 seconds of wall time, all hardware threads, GPU if available
+.\build-cuda\Release\filo2.exe instances/I/Lazio.vrp --time-limit 60 --outpath results-run/
 
-..\filo2\build\Release\filo2.exe instances/I/Lazio.vrp --neighbors-num 1500 --coreopt-iterations 5000 --seed 0 --outpath benchmark-results/Lazio/original
-.\build-cpu-parity\Release\filo2.exe instances/I/Lazio.vrp --neighbors-num 1500 --coreopt-iterations 5000 --seed 0 --outpath benchmark-results/Lazio/omp
-.\build-cuda\Release\filo2.exe instances/I/Lazio.vrp --neighbors-num 1500 --coreopt-iterations 5000 --seed 0 --outpath benchmark-results/Lazio/cuda
+# Deterministic run with a fixed work budget (same result for any --threads when --replicas is fixed)
+.\build-cuda\Release\filo2.exe instances/I/Lazio.vrp --coreopt-iterations 100000 --replicas 1
+
+# Original sequential FILO2 pipeline
+.\build-cuda\Release\filo2.exe instances/I/Lazio.vrp --decomp 0 --coreopt-iterations 100000
 ```
 
-The adjacent `..\filo2` executable is the original build used for this comparison; it is not built by this repository. Each `--outpath` contains a `*.out` file with objective and solver-reported total time, and a `*.vrp.sol` route file. For example, to check exact parity:
+The run writes `<instance>_seed-<seed>.out` (objective and seconds) and `<instance>_seed-<seed>.vrp.sol` (routes) into
+`--outpath`. `filo2 --help` lists all options. The most important ones:
+
+| Option | Meaning |
+|---|---|
+| `--time-limit S` | wall-clock limit for the whole run (decomposed mode) |
+| `--coreopt-iterations N` | work budget when no time limit is given (global-equivalent FILO2 iterations, default 100,000) |
+| `--threads T` | worker threads (default: all hardware threads) |
+| `--gpu 0\|1` | GPU neighbor engine (CUDA builds, or the `filo2_cuda` library) |
+| `--replicas N` | CoreOpt replicas per sub-problem (0 = automatic: threads / sub-problems) |
+| `--decomp 0\|1` | decomposed pipeline (default) or original sequential FILO2 |
+| `--decomp-size N`, `--decomp-rounds N`, `--decomp-routemin N` | decomposition tuning (0 = automatic) |
+| `--seed N`, `--outpath DIR` | random seed, output directory |
+
+Instance files use the CVRPLIB format (`DIMENSION`, `CAPACITY`, `NODE_COORD_SECTION`, `DEMAND_SECTION`; header lines may
+come in any order).
+
+## Tools and tests
 
 ```powershell
-$original = 'benchmark-results/Lazio/original/Lazio.vrp_seed-0.vrp.sol'
-$parallel = 'benchmark-results/Lazio/omp/Lazio.vrp_seed-0.vrp.sol'
-(Get-FileHash $original -Algorithm SHA256).Hash -eq (Get-FileHash $parallel -Algorithm SHA256).Hash
-```
-
-`Parameters.hpp` lists the solver's other options and defaults. Build and benchmark directories are local artifacts and are excluded from Git.
-
-## Tests and scope of verification
-
-```powershell
-ctest --test-dir build-cpu-parity -C Release --output-on-failure
 ctest --test-dir build-cuda -C Release --output-on-failure
+
+python tools/validate_solution.py instances/I/Lazio.vrp results-run/Lazio.vrp_seed-0.vrp.sol
+python tools/run_bench.py --exe build-cuda/Release/cudacvrp.exe --instances instances/I/*.vrp --seeds 0 1 2 `
+       --label ours-60s --out bench/ -- --time-limit 60
+python tools/compare.py bench/results.csv --short results/csvs/filo2-i.csv --long results/csvs/filo2-i-long.csv `
+       --bks-dir results/i-bks
 ```
 
-The test suite covers the CPU grid reference, CUDA memory planning, `KDTree` versus grid-neighbor cases, and (with CUDA enabled) the GPU neighbor implementation. The current CUDA build passed all four configured tests. The three full solver comparisons above provide the end-to-end evidence for original/OpenMP output parity. Neither the unit tests nor three instance runs establish a universal parity guarantee for the CUDA build.
+* `point_grid_test`: the CPU grid against brute force (uniform, clustered, duplicate, collinear and lattice points;
+  exact order, including ties).
+* `cuda_group_knn_test`: the GPU group engine against the CPU grid (same exact lists), plus a timing figure.
+* `cuda_grid_knn_test`, `cpu_grid_knn_test`, `kdtree_vs_gridknn_test`, `cuda_memory_plan_test`: the original global
+  k-NN code.
+* `solver_test`: end-to-end runs on generated instances. It checks determinism across thread counts, GPU on and off,
+  the sequential pipeline, that `--time-limit` is respected, and degenerate 1- and 3-customer instances. Every solution
+  is validated (coverage, capacity, recomputed cost).
+
+## Limitations
+
+* With `--time-limit`, results depend on machine speed and thread scheduling. Iteration mode (`--coreopt-iterations`)
+  is deterministic for a fixed `--replicas`.
+* Group boundaries restrict moves within a round. Rotating the partition every round lets routes on both sides of a
+  boundary be optimized together in a later round, but a single round cannot move customers across groups.
+* On small instances (a few hundred to a few thousand customers) the decomposition reduces to one sub-problem and the
+  gain comes from parallel replicas only. Specialized solvers such as HGS-CVRP remain very strong there.
+* The comparison above uses FILO2's own published numbers (on its own I instances, from a different machine) and one
+  seed per instance.
 
 ## Attribution and license
 
-This project builds on Luca Accorsi and Daniele Vigo, “Routing one million customers in a handful of minutes,” *Computers & Operations Research* 164 (2024), 106562 ([DOI](https://doi.org/10.1016/j.cor.2024.106562); [original repository](https://github.com/acco93/filo2)). The code is distributed under the [GNU General Public License v3.0](LICENSE).
+Based on Luca Accorsi and Daniele Vigo, "Routing one million customers in a handful of minutes", *Computers & Operations
+Research* 164 (2024) 106562 ([DOI](https://doi.org/10.1016/j.cor.2024.106562),
+[original repository](https://github.com/acco93/filo2)). Instance sets: I by Accorsi & Vigo (2024), X by Uchoa et al.
+(2017), B by Arnold, Gendreau & Sörensen (2019). Distributed under the [GNU General Public License v3.0](LICENSE).

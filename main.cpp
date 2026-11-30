@@ -1,4 +1,7 @@
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <thread>
 
 #include "Parameters.hpp"
 #include "base/PrettyPrinter.hpp"
@@ -7,6 +10,8 @@
 #include "instance/Instance.hpp"
 #include "localsearch/LocalSearch.hpp"
 #include "movegen/MoveGenerators.hpp"
+#include "knn/GroupKnnBackend.hpp"
+#include "opt/Decomposition.hpp"
 #include "opt/RuinAndRecreate.hpp"
 #include "opt/SimulatedAnnealing.hpp"
 #include "opt/bpp.hpp"
@@ -18,13 +23,243 @@
     #include <omp.h>
 #endif
 
+#ifdef FILO2_USE_CUDA
+    #include "cuda/GpuSisr.hpp"
+
+// The GPU SISR as the second kind of worker of the decomposed CoreOpt rounds.
+class GpuSisrImprover : public cobra::RouteImprover {
+public:
+    filo2_cuda::GpuSisr sisr;
+    cobra::RouteList improve(const cobra::RouteList& routes, double seconds, double fraction_start, double fraction_end,
+                             unsigned int seed) override {
+        return sisr.improve(routes, seconds, fraction_start, fraction_end, seed);
+    }
+    long long iterations() const override {
+        return sisr.iterations();
+    }
+};
+#endif
+
 #ifdef GUI
     #include "Renderer.hpp"
 #endif
 
+// File name of `pathname` (handles both '/' and, on Windows, '\' separators).
 auto get_basename(const std::string& pathname) -> std::string {
-    return {std::find_if(pathname.rbegin(), pathname.rend(), [](char c) { return c == '/'; }).base(), pathname.end()};
+    return std::filesystem::path(pathname).filename().string();
 }
+
+// Writes the `.out` (objective, seconds) and `.vrp.sol` files.
+static void store_results(const Parameters& params, const cobra::Instance& instance, const cobra::Solution& best_solution,
+                          cobra::Timer& global_timer) {
+    // Millisecond resolution (FILO2 originally printed whole seconds).
+    const double global_time_elapsed = global_timer.elapsed_time<std::chrono::milliseconds>() / 1000.0;
+
+#ifdef VERBOSE
+    std::cout << "\n";
+    std::cout << "Best solution found:\n";
+    std::cout << "obj = " << best_solution.get_cost() << ", n. routes = " << best_solution.get_routes_num() << "\n";
+
+    std::cout << "\n";
+    std::cout << "Run completed in " << global_time_elapsed << " seconds ";
+#endif
+
+    const auto outfile = params.get_outpath() + get_basename(params.get_instance_path()) + "_seed-" + std::to_string(params.get_seed()) +
+                         ".out";
+
+    std::filesystem::create_directories(params.get_outpath());
+
+    auto out_stream = std::ofstream(outfile);
+    out_stream << std::setprecision(10);
+    out_stream << best_solution.get_cost() << "\t" << global_time_elapsed << "\n";
+    cobra::Solution::store_to_file(
+        instance, best_solution,
+        params.get_outpath() + get_basename(params.get_instance_path()) + "_seed-" + std::to_string(params.get_seed()) + ".vrp.sol");
+
+#ifdef VERBOSE
+    std::cout << "\n";
+    std::cout << "Results stored in\n";
+    std::cout << " - " << outfile << "\n";
+    std::cout << " - "
+              << params.get_outpath() + get_basename(params.get_instance_path()) + "_seed-" + std::to_string(params.get_seed()) + ".vrp.sol"
+              << "\n";
+#endif
+
+}
+
+
+#ifndef TIMELIMIT
+// Parallel pipeline: regional Clarke & Wright, decomposed ROUTEMIN, decomposed COREOPT. Uses the same SA schedule,
+// adaptive-state initialization and (global-equivalent) iteration budgets as the sequential FILO2 pipeline.
+static int run_decomposed(const Parameters& params, const cobra::Instance& instance, cobra::Solution& best_solution,
+                          cobra::Timer& global_timer) {
+    auto rand_engine = std::mt19937(params.get_seed());
+    const auto tolerance = params.get_tolerance();
+
+    cobra::DecompositionSettings ds;
+    ds.threads = params.get_threads() > 0 ? params.get_threads() : static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    ds.target_size = params.get_decomp_size();
+    ds.rounds = params.get_decomp_rounds();
+    ds.replicas = params.get_replicas();
+    ds.total_iterations = params.get_coreopt_iterations();
+    ds.neighbors_num = params.get_neighbors_num();
+    ds.granular_neighbors = params.get_sparsification_rule_neighbors();
+    ds.solution_cache_size = params.get_solution_cache_size();
+    ds.seed = static_cast<unsigned int>(params.get_seed());
+    ds.coreopt.gamma_base = params.get_gamma_base();
+    ds.coreopt.delta = params.get_delta();
+    ds.coreopt.shaking_lb = params.get_shaking_lb_factor();
+    ds.coreopt.shaking_ub = params.get_shaking_ub_factor();
+    ds.coreopt.tolerance = tolerance;
+    #ifdef VERBOSE
+    ds.verbose = true;
+    #else
+    ds.verbose = false;
+    #endif
+
+    // GPU-resident k-NN engine for the in-region neighbor queries of every round (CPU grid fallback otherwise). In CUDA
+    // builds it is linked in; other builds load it from the filo2_cuda shared library if present.
+    std::unique_ptr<cobra::GroupKnnBackend> gpu;
+    {
+        std::string message = "disabled by --gpu 0";
+        if (params.get_gpu()) {
+            std::vector<double> xs(instance.get_vertices_num()), ys(instance.get_vertices_num());
+            for (int v = 0; v < instance.get_vertices_num(); ++v) {
+                xs[v] = instance.get_x_coordinate(v);
+                ys[v] = instance.get_y_coordinate(v);
+            }
+            gpu = cobra::make_gpu_knn_backend(xs, ys, &message);
+        }
+        ds.gpu = gpu.get();
+    #ifdef VERBOSE
+        std::cout << (gpu ? "GPU k-NN engine ready: " + gpu->description() + ".\n"
+                          : "GPU k-NN engine unavailable (" + message + "); using CPU grids.\n");
+    #endif
+    }
+
+    #ifdef FILO2_USE_CUDA
+    // GPU SISR: optimizes a share of the groups of every CoreOpt round concurrently with the CPU threads.
+    std::unique_ptr<GpuSisrImprover> improver;
+    if (params.get_gpu() && params.get_gpu_share() > 0.0 && params.get_time_limit() > 0.0) {
+        const int n = instance.get_vertices_num();
+        std::vector<double> xs(n), ys(n);
+        std::vector<int> demand(n);
+        for (int v = 0; v < n; ++v) {
+            xs[v] = instance.get_x_coordinate(v);
+            ys[v] = instance.get_y_coordinate(v);
+            demand[v] = instance.get_demand(v);
+        }
+        filo2_cuda::GpuSisrSettings gs;
+        gs.temperature = params.get_gpu_temperature();
+        std::string message;
+        improver = std::make_unique<GpuSisrImprover>();
+        if (improver->sisr.init(xs, ys, demand, instance.get_vehicle_capacity(), gs, message)) {
+            ds.improver = improver.get();
+            ds.improver_share = params.get_gpu_share();
+        } else {
+            improver.reset();
+        }
+        #ifdef VERBOSE
+        std::cout << (ds.improver ? "GPU SISR ready (share " + std::to_string(ds.improver_share) + ").\n"
+                                  : "GPU SISR unavailable (" + message + ").\n");
+        #endif
+    }
+    #endif
+    auto solver = cobra::DecomposedSolver(instance, ds);
+
+    cobra::Timer timer;
+    auto routes = solver.clarke_and_wright(params.get_cw_lambda(), params.get_cw_neighbors());
+    cobra::load_routes(instance, best_solution, routes);
+    #ifdef VERBOSE
+    std::cout << "Regional CLARKE&WRIGHT done in " << timer.elapsed_time<std::chrono::milliseconds>() / 1000.0
+              << " s: obj = " << best_solution.get_cost() << ", n. routes = " << best_solution.get_routes_num() << ".\n\n";
+    #endif
+    timer.reset();
+    const auto kmin = bpp::greedy_first_fit_decreasing(instance);
+    if (kmin < static_cast<int>(routes.size())) {
+    #ifdef VERBOSE
+        std::cout << "Running ROUTEMIN (" << (params.get_decomp_routemin() > 0 ? "decomposed" : "sequential") << ", bound "
+                  << kmin << " routes).\n";
+    #endif
+        if (params.get_decomp_routemin() > 0) {
+            // Decomposed RouteMin: one pass with a large budget (40x the global iteration budget of the sequential
+            // RouteMin). Every group stops at its own bin-packing bound; with --time-limit, every group also gets a time slice
+            // of 30% of the limit. On Lazio (1M customers, 60 s) budgets of 1x/3x/10x/40x gave final objectives of
+            // 3158.3M/3156.2M/3154.1M/3152.7M (80x: no further route reduction, less CoreOpt time), and one long pass
+            // beat several shorter passes on rotated partitions (3153.3M). Further passes are only run in iteration mode
+            // while they still remove routes (up to --decomp-routemin passes).
+            constexpr int budget_factor = 40;
+            const bool timed = params.get_time_limit() > 0.0;
+            const double time_cap = timed ? params.get_routemin_share() * params.get_time_limit() -
+                                                global_timer.elapsed_time<std::chrono::milliseconds>() / 1000.0
+                                          : 0.0;
+            // With a time limit, RouteMin is skipped entirely when its share has already been used by the earlier phases.
+            const int max_passes = timed ? (time_cap > 0.0 ? 1 : 0) : params.get_decomp_routemin();
+            for (int pass = 0; pass < max_passes; ++pass) {
+                const auto before = routes.size();
+                routes = solver.routemin(routes, budget_factor * params.get_routemin_iterations(), tolerance, 1, pass,
+                                         timed ? time_cap : 0.0);
+        #ifdef VERBOSE
+                std::cout << "  pass " << pass + 1 << ": obj = " << cobra::routes_cost(instance, routes) << ", n. routes = "
+                          << routes.size() << " (" << timer.elapsed_time<std::chrono::milliseconds>() / 1000.0 << " s)" << std::endl;
+        #endif
+                if (routes.size() >= before || static_cast<int>(routes.size()) <= kmin) break;
+            }
+        } else {
+            // Original sequential ROUTEMIN on the whole instance.
+            auto move_generators = cobra::MoveGenerators(instance, params.get_sparsification_rule_neighbors());
+            // With a time limit the sequential RouteMin also stops at 30% of the limit.
+            const auto deadline =
+                std::chrono::steady_clock::now() +
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(std::max(
+                    0.0, params.get_routemin_share() * params.get_time_limit() - global_timer.elapsed_time<std::chrono::milliseconds>() / 1000.0)));
+            best_solution = routemin(instance, best_solution, rand_engine, move_generators, kmin, params.get_routemin_iterations(),
+                                     tolerance, /*quiet=*/false, params.get_time_limit() > 0.0 ? &deadline : nullptr);
+            routes = cobra::extract_routes(instance, best_solution);
+        }
+    #ifdef VERBOSE
+        std::cout << "Done in " << timer.elapsed_time<std::chrono::milliseconds>() / 1000.0
+                  << " s: obj = " << cobra::routes_cost(instance, routes) << ", n. routes = " << routes.size() << ".\n\n";
+    #endif
+    }
+
+    auto vertices_dist = std::uniform_int_distribution(instance.get_vertices_begin(), instance.get_vertices_end() - 1);
+    cobra::Welford welf;
+    for (int i = 0; i < instance.get_vertices_num(); ++i) {
+        welf.update(instance.get_cost(vertices_dist(rand_engine), vertices_dist(rand_engine)));
+    }
+    const double t_initial = welf.get_mean() * params.get_sa_initial_factor();
+    solver.set_temperatures(t_initial, t_initial * params.get_sa_final_factor());
+
+    auto gamma = std::vector<double>(instance.get_vertices_num(), params.get_gamma_base());
+    auto gamma_counter = std::vector<int>(instance.get_vertices_num(), 0);
+    const auto omega_base = std::max(1, static_cast<int>(std::ceil(std::log(instance.get_vertices_num()))));
+    auto omega = std::vector<int>(instance.get_vertices_num(), omega_base);
+
+    if (params.get_time_limit() > 0.0) {
+        // Whole-run wall-clock limit: CoreOpt gets what is left after preprocessing, construction and RouteMin, minus a
+        // margin for writing the results.
+        const double elapsed = global_timer.elapsed_time<std::chrono::milliseconds>() / 1000.0;
+        // Covers the overrun of the last round and writing the results (about 1 s on 1M customers).
+        const double margin = 1.0 + 0.015 * params.get_time_limit();
+        solver.set_time_limit(std::max(0.05, params.get_time_limit() - elapsed - margin));
+    }
+    const auto dstats = solver.coreopt(routes, gamma, gamma_counter, omega);
+    cobra::load_routes(instance, best_solution, routes);
+
+    #ifdef VERBOSE
+    std::cout << "\nDecomposed COREOPT done in " << dstats.wall_seconds << " s (" << dstats.iterations << " iterations; thread time "
+              << dstats.setup_seconds << " s setup, " << dstats.coreopt_seconds << " s optimization: " << dstats.rr_seconds
+              << " s ruin&recreate, " << dstats.ls_seconds << " s local search; " << dstats.neighbor_lists_built
+              << " long neighbor lists built; setup = " << dstats.setup_breakdown[0] << " s copy, " << dstats.setup_breakdown[1]
+              << " s grid+granular, " << dstats.setup_breakdown[2] << " s instance+solution, " << dstats.setup_breakdown[3]
+              << " s movegen; GPU: " << dstats.gpu_queries << " rounds, " << dstats.gpu_seconds << " s).\n";
+    #endif
+    (void)dstats;
+    store_results(params, instance, best_solution, global_timer);
+    return EXIT_SUCCESS;
+}
+#endif
 
 
 // Few notes:
@@ -52,8 +287,17 @@ int main(int argc, char* argv[]) {
 #ifdef _OPENMP
     preprocessing_threads = omp_get_max_threads();
 #endif
+    int global_neighbors_num = params.get_neighbors_num();
+#ifndef TIMELIMIT
+    if (params.get_decomp() && params.get_decomp_routemin() > 0) {
+        // Every stage of the decomposed pipeline (regional Clarke & Wright, RouteMin, CoreOpt) computes exact k-NN lists
+        // inside its own regions, so no global neighbor lists are needed (on Lazio, 1M customers, the global lists were
+        // 6 GB and took 28 s). Only the trivial self-list is built. The sequential-RouteMin ablation keeps them.
+        global_neighbors_num = 1;
+    }
+#endif
     std::optional<cobra::Instance> maybe_instance =
-        cobra::Instance::make(params.get_instance_path(), params.get_neighbors_num(), preprocessing_threads);
+        cobra::Instance::make(params.get_instance_path(), global_neighbors_num, preprocessing_threads);
 #ifdef VERBOSE
     std::cout << "Done in " << timer.elapsed_time<std::chrono::seconds>() << " seconds.\n\n";
 #endif
@@ -69,6 +313,12 @@ int main(int argc, char* argv[]) {
 #ifdef VERBOSE
     std::cout << "Running CLARKE&WRIGHT to generate an initial solution.\n";
     timer.reset();
+#endif
+#ifndef TIMELIMIT
+    if (params.get_decomp()) {
+        // Parallel pipeline: regional Clarke & Wright, decomposed ROUTEMIN and COREOPT (opt/Decomposition.hpp).
+        return run_decomposed(params, instance, best_solution, global_timer);
+    }
 #endif
     cobra::clarke_and_wright(instance, best_solution, params.get_cw_lambda(), params.get_cw_neighbors());
 #ifdef VERBOSE
@@ -131,6 +381,7 @@ int main(int argc, char* argv[]) {
         std::cout << "Done in " << timer.elapsed_time<std::chrono::seconds>() << " seconds.\n\n";
 #endif
     }
+
 
 
     auto rvnd0 = cobra::RandomizedVariableNeighborhoodDescent(
@@ -473,37 +724,7 @@ int main(int argc, char* argv[]) {
 #endif
     }
 
-    int global_time_elapsed = global_timer.elapsed_time<std::chrono::seconds>();
-
-#ifdef VERBOSE
-    std::cout << "\n";
-    std::cout << "Best solution found:\n";
-    std::cout << "obj = " << best_solution.get_cost() << ", n. routes = " << best_solution.get_routes_num() << "\n";
-
-    std::cout << "\n";
-    std::cout << "Run completed in " << global_time_elapsed << " seconds ";
-#endif
-
-    const auto outfile = params.get_outpath() + get_basename(params.get_instance_path()) + "_seed-" + std::to_string(params.get_seed()) +
-                         ".out";
-
-    std::filesystem::create_directories(params.get_outpath());
-
-    auto out_stream = std::ofstream(outfile);
-    out_stream << std::setprecision(10);
-    out_stream << best_solution.get_cost() << "\t" << global_time_elapsed << "\n";
-    cobra::Solution::store_to_file(
-        instance, best_solution,
-        params.get_outpath() + get_basename(params.get_instance_path()) + "_seed-" + std::to_string(params.get_seed()) + ".vrp.sol");
-
-#ifdef VERBOSE
-    std::cout << "\n";
-    std::cout << "Results stored in\n";
-    std::cout << " - " << outfile << "\n";
-    std::cout << " - "
-              << params.get_outpath() + get_basename(params.get_instance_path()) + "_seed-" + std::to_string(params.get_seed()) + ".vrp.sol"
-              << "\n";
-#endif
+    store_results(params, instance, best_solution, global_timer);
 
     return EXIT_SUCCESS;
 }

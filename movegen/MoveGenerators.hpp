@@ -149,7 +149,10 @@ namespace cobra {
     // K-nearest neighbors move generators.
     class MoveGenerators : private NonCopyable<MoveGenerators> {
     public:
-        MoveGenerators(const Instance& instance, int k)
+        // `parallel_construction` enables an OpenMP loop for large instances. Pass false when constructing from worker
+        // threads (the decomposition builds one MoveGenerators per sub-problem concurrently): an OpenMP region started from
+        // a std::thread is not nested, so every worker would start a full team, oversubscribing the cores.
+        MoveGenerators(const Instance& instance, int k, bool parallel_construction = true)
             :  // -1 as neighbors[0] == i and we skip (i, i) move gens.
             max_num_neighbors(std::min(k, instance.get_vertices_num() - 1))
             , heap(MoveGeneratorsHeap())
@@ -171,10 +174,10 @@ namespace cobra {
             // square root for each of those candidates.
             std::vector<double> cutoff_costs(instance.get_vertices_num());
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) if(instance.get_vertices_num() >= 10000)
+            #pragma omp parallel for schedule(static) if(parallel_construction && instance.get_vertices_num() >= 10000)
 #endif
             for (int i = instance.get_vertices_begin(); i < instance.get_vertices_end(); ++i) {
-                const auto& neighbors = instance.get_neighbors_of(i);
+                const auto& neighbors = instance.get_granular_neighbors_of(i);
                 cutoff_costs[i] = instance.get_cost(i, neighbors[neighbors_end - 1]);
             }
 
@@ -186,7 +189,7 @@ namespace cobra {
             }
 
             for (int i = instance.get_vertices_begin(); i < instance.get_vertices_end(); ++i) {
-                const auto& ineighbors = instance.get_neighbors_of(i);
+                const auto& ineighbors = instance.get_granular_neighbors_of(i);
 
                 for (int p = neighbors_begin; p < neighbors_end; ++p) {
                     assert(p < static_cast<int>(ineighbors.size()));
@@ -213,7 +216,7 @@ namespace cobra {
                         continue;
                     }
 
-                    const auto& jneighbors = instance.get_neighbors_of(j);
+                    const auto& jneighbors = instance.get_granular_neighbors_of(j);
 
                     const double cij = cost;
                     const double cjn = cutoff_costs[j];

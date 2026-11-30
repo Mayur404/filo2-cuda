@@ -17,14 +17,24 @@ namespace cobra {
     std::optional<Instance> Instance::make(const std::string& filepath, int neighbors_num, int threads_num,
                                            const std::vector<std::vector<int>>& neighbors_) {
 
+        Timer parse_timer;
         Parser parser(filepath);
 
         std::optional<InstanceData> maybe_data = parser.Parse();
         if (!maybe_data.has_value()) {
+            std::cerr << "Error: cannot read or parse instance file '" << filepath
+                      << "' (expected a CVRPLIB file with DIMENSION, CAPACITY, NODE_COORD_SECTION and DEMAND_SECTION).\n";
             return std::nullopt;
         }
-
-        return Instance(std::move(maybe_data.value()), neighbors_num, threads_num, neighbors_);
+#ifdef VERBOSE
+        std::cout << "  parsing: " << parse_timer.elapsed_time<std::chrono::milliseconds>() << " ms\n";
+#endif
+        Timer knn_timer;
+        auto instance = Instance(std::move(maybe_data.value()), neighbors_num, threads_num, neighbors_);
+#ifdef VERBOSE
+        std::cout << "  neighbor lists: " << knn_timer.elapsed_time<std::chrono::milliseconds>() << " ms\n";
+#endif
+        return instance;
     }
 
     // static
@@ -37,6 +47,37 @@ namespace cobra {
     Instance Instance::make(InstanceData&& data, int num_neighbors, int threads_num,
                             const std::vector<std::vector<int>>& neighbors_) {
         return Instance(std::move(data), num_neighbors, threads_num, neighbors_);
+    }
+
+    // static
+    Instance Instance::make_with_neighbors(InstanceData&& data, std::vector<std::vector<int>>&& neighbors_) {
+        return Instance(std::move(data), std::move(neighbors_), ProvidedNeighborsTag{});
+    }
+
+    // static
+    Instance Instance::make_lazy(InstanceData&& data, std::vector<std::vector<int>>&& granular, NeighborProvider provider) {
+        const auto n = data.xcoords.size();
+        Instance instance(std::move(data), std::vector<std::vector<int>>(n), ProvidedNeighborsTag{});
+        instance.lazy_neighbors = true;
+        instance.neighbors_ready.assign(n, 0);
+        instance.granular_neighbors = std::move(granular);
+        instance.neighbor_provider = std::move(provider);
+        return instance;
+    }
+
+    Instance::Instance(InstanceData&& data, std::vector<std::vector<int>>&& neighbors_, ProvidedNeighborsTag) {
+        vehicle_capacity = data.vehicle_capacity;
+        xcoords = std::move(data.xcoords);
+        ycoords = std::move(data.ycoords);
+        demands = std::move(data.demands);
+        depot_costs.resize(xcoords.size());
+        for (std::size_t i = 0; i < xcoords.size(); ++i) {
+            const double dx = xcoords[i] - xcoords[get_depot()];
+            const double dy = ycoords[i] - ycoords[get_depot()];
+            depot_costs[i] = fastround(std::sqrt(dx * dx + dy * dy));
+        }
+        assert(neighbors_.size() == xcoords.size());
+        neighbors = std::move(neighbors_);
     }
 
     Instance::Instance(InstanceData data, int neighbors_num, int threads_num,

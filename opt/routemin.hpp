@@ -12,7 +12,9 @@
 
 // Route minimization procedure.
 inline cobra::Solution routemin(const cobra::Instance &instance, const cobra::Solution &source, std::mt19937 &rand_engine,
-                                cobra::MoveGenerators &move_generators, int kmin, int max_iter, double tolerance) {
+                                cobra::MoveGenerators &move_generators, int kmin, int max_iter, double tolerance,
+                                bool quiet = false,
+                                const std::chrono::steady_clock::time_point *deadline = nullptr) {
 
 #ifdef VERBOSE
     auto partial_time_begin = std::chrono::high_resolution_clock::now();
@@ -74,10 +76,15 @@ inline cobra::Solution routemin(const cobra::Instance &instance, const cobra::So
 
     for (auto iter = 0; iter < max_iter; iter++) {
 
+        // Optional wall-clock deadline (decomposed pipeline with --time-limit).
+        if (deadline != nullptr && (iter & 7) == 0 && std::chrono::steady_clock::now() >= *deadline) {
+            break;
+        }
+
 #ifdef VERBOSE
         partial_time_end = std::chrono::high_resolution_clock::now();
         const auto elapsed_time = std::chrono::duration_cast<std::chrono::seconds>(partial_time_end - partial_time_begin).count();
-        if (elapsed_time > 1) {
+        if (!quiet && elapsed_time > 1) {
 
             const auto progress = 100.0f * (iter + 1.0f) / static_cast<double>(max_iter);
             const auto elapsed_seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::high_resolution_clock::now() -

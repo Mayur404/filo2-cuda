@@ -56,6 +56,15 @@ ANTIGRAVITY_REPORT.md
 *.out
 *.sol
 
+# Local benchmark runs and LaTeX build artifacts
+bench/
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.pdf
+
 # Bulk datasets, images & results (kept on local disk, excluded from repository)
 results/
 benchmark-results/
