@@ -20,6 +20,11 @@
 //   4. writes the best sub-solutions back. CoreOpt sub-solutions are never worse than the routes they started from, so
 //      the global objective is monotonically non-increasing during CoreOpt.
 //
+// Heterogeneous CoreOpt rounds (optional `RouteImprover`, the GPU SISR of cuda/GpuSisr.hpp in CUDA builds): with one
+// replica per group, a random subset of the groups holding about `improver_share` of the customers is handed to the
+// improver, which optimizes it concurrently with the CPU threads (which skip those groups); with replicas (small
+// instances), the improver optimizes the whole solution as one more replica and the better result is kept.
+//
 // Every sub-problem uses its own RNG seeded by (seed, phase/round, group index), so the result does not depend on the
 // number of threads or on thread scheduling.
 

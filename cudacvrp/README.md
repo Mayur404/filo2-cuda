@@ -1,19 +1,28 @@
-# Single-file solvers
+# Single-file solver
 
-| File | What it is | Size |
-|---|---|---|
-| `cudacvrp.cu` | **The final solver** in one CUDA file: decomposed FILO2 (regional Clarke & Wright, decomposed RouteMin and CoreOpt in parallel rounds) with the GPU neighbor engine. *Generated* from the repository sources by `tools/amalgamate.py`; its output is byte-identical to the multi-file build for the same options. | ~16,000 lines |
-| `sisr_cvrp.cu` | An independent, compact solver written from scratch: the same decomposition and GPU k-NN, but the improvement engine is SISR (Christiaens & Vanden Berghe 2020) with an optional granular local search. Easy to read and modify. Finds the optimum of small instances quickly (X-n101-k25 in seconds), but on Lazio (1M customers, 60 s) it is about 0.5% worse than `cudacvrp.cu` (3,168.1 M vs 3,152–3,154 M). | ~1,400 lines |
-
-Do not edit `cudacvrp.cu` by hand. Change the sources and regenerate it:
+[`cudacvrp.cu`](cudacvrp.cu) is the whole solver in one CUDA translation unit (about 17,600 lines, with a table of
+contents at the top). It is **generated** from the repository sources by `tools/amalgamate.py`; for the same options its
+output is identical to the multi-file build. Do not edit it by hand - change the sources and regenerate it:
 
 ```powershell
 python tools/amalgamate.py          # writes cudacvrp/cudacvrp.cu
 ```
 
+Results of the final benchmark: [`RESULTS.md`](RESULTS.md).
+
+## Where to read what
+
+| Section in `cudacvrp.cu` | Content |
+|---|---|
+| `main.cpp` | the pipeline: construction, RouteMin, heterogeneous CoreOpt rounds |
+| `opt/Decomposition.hpp` | partition into groups, parallel rounds, CPU/GPU split of every round |
+| `cuda/GpuSisr.cu` | the GPU search: one warp per group, SISR + local search in shared memory |
+| `cuda/CudaGroupKnn.cu` | the GPU nearest-neighbor engine (per-group grids) |
+| `opt/CoreOpt.hpp`, `localsearch/`, `movegen/` | FILO2's CPU optimizer (Accorsi & Vigo) |
+
 ## Build
 
-With CMake (CUDA build): `cmake --build build-cuda --config Release --target cudacvrp sisr_cvrp`.
+With CMake (CUDA build): `cmake --build build-cuda --config Release --target cudacvrp`.
 
 Directly with nvcc (replace `sm_89` by your GPU's architecture):
 
@@ -28,8 +37,8 @@ nvcc -O3 -std=c++17 -arch=sm_89 -Xcompiler "-O3 -march=native -fopenmp" cudacvrp
 
 ```powershell
 cudacvrp.exe instances/I/Lazio.vrp --time-limit 60 --outpath results/
-sisr_cvrp.exe instances/I/Lazio.vrp --time-limit 60 --outpath results/
+cudacvrp.exe instances/I/Lazio.vrp --time-limit 60 --gpu-share 0     # CPU only (ablation)
 ```
 
-Both write `<instance>_seed-<seed>.vrp.sol` and `.out` (objective and seconds), so `tools/validate_solution.py`,
-`tools/run_bench.py` and `tools/compare.py` work with either. `cudacvrp.exe --help` lists all options.
+It writes `<instance>_seed-<seed>.vrp.sol` (routes) and `.out` (objective and seconds). `cudacvrp.exe --help` lists all
+options.

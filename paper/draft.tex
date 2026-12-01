@@ -1,419 +1,379 @@
 \documentclass[11pt,a4paper]{article}
-\usepackage[margin=0.85in]{geometry}
-\usepackage[T1]{fontenc}
-\usepackage{lmodern,microtype}
-\usepackage{amsmath,amssymb,booktabs}
-\usepackage[round,authoryear]{natbib}
-\usepackage{algorithm}
-\usepackage{algpseudocode}
+\usepackage{amsmath,booktabs,algorithm,algpseudocode,tikz,graphicx}
 \usepackage[hidelinks]{hyperref}
-\newcommand{\TBD}{\textbf{TBD}}
+\setlength{\textwidth}{165mm}
+\setlength{\oddsidemargin}{0mm}
+\setlength{\evensidemargin}{0mm}
+\setlength{\textheight}{235mm}
+\setlength{\topmargin}{-12mm}
 \newcommand{\clip}{\operatorname{clip}}
-\newcommand{\rnd}{\operatorname{round}}
-\title{Parallel route-based decomposition of FILO2 with GPU neighbors for million-customer CVRP}
-\author{\TBD}
-\date{Draft: results pending}
-
+\title{Heterogeneous CPU-GPU decomposition for million-customer capacitated vehicle routing}
+\author{TBD}
+\date{}
 \begin{document}
 \maketitle
+
 \begin{abstract}
-We describe an extension of FILO2 for the capacitated vehicle routing
-problem combining regional Clarke--Wright construction, decomposed route
-minimization, and parallel route-group CoreOpt. Rotated recursive bisection
-changes route groups between rounds. A GPU-resident neighbor engine
-computes exact group-restricted short lists, while CPU grids provide lazy
-long lists. Independent replicas exploit spare workers on small instances.
-Customer adaptation persists through winning replicas, and annealing uses
-windows of a global schedule. CoreOpt merges local best solutions
-monotonically and supports either global-equivalent iteration budgets or
-throughput-sized rounds with a shared deadline. Full experiments on X, B,
-and million-scale I instances are pending: speedup, quality gaps, and
-thread scaling are \TBD.
+We describe a heterogeneous extension of FILO2 for capacitated vehicle routing with up to one million customers. Complete routes are partitioned spatially with moving borders. CPU threads run FILO2 CoreOpt on large groups while GPU warps run shared-memory SISR on small groups drawn from approximately 35\% of the customers. Exact group-restricted GPU nearest-neighbor queries support the pipeline. Feasible incumbents and CPU cost checks make improvement-round merging monotone. With a 60\,s whole-run budget on a Ryzen 7 7735HS and RTX 4070 Laptop GPU, single-seed runs improve on published FILO2 short-run means on 38 of 40 instances and long-run means on 18 of 40. On the 20 Italian instances, the counts are 20 and 10. For one-million-customer Lazio, the cost is 3,148,283,727 in 58.9\,s, 0.092\% above the best known solution. The hybrid improves on CPU-only search on 30 of 33 paired instances, including all 20 Italian instances (sign test $p=1.4\times10^{-6}$). These observations use one seed per instance and FILO2 references measured on a different machine; they do not establish same-machine speedup or new best known solutions.
 \end{abstract}
 
 \section{Introduction}
-The capacitated vehicle routing problem (CVRP) assigns customers with demands
-to depot-to-depot routes of capacity $Q$, minimizing total travel cost. At
-hundreds of thousands or millions of customers, both constructing useful
-neighborhoods and repeatedly improving the routes become substantial costs.
-We consider the planar, rounded Euclidean instances supported by this
-implementation: customers are served once, and each route's total demand
-must not exceed $Q$.
+The capacitated vehicle routing problem (CVRP) asks for depot-to-depot routes serving $n$ customers exactly once, subject to vehicle capacity $Q$, with minimum total travel cost. At hundreds of thousands or millions of customers, neighborhood preprocessing and repeated solution traversal become substantial costs. Short operational budgets require localized search and economical data access.
 
-FILO, introduced by \citet{accorsi2021filo}, and its large-scale adaptation
-FILO2 \citep{accorsi2024filo2} provide the starting point. In the repository's
-original CoreOpt branch, iterations execute sequentially: ruin and recreate
-perturbs the current solution, a composed variable-neighborhood descent
-improves it, and simulated annealing controls acceptance. Selective vertex
-caching records the vertices touched by these operations. The motivation
-for decomposition is that an iteration typically acts on a spatially local
-portion of the solution. This is an engineering observation, not a guarantee
-that distant routes never interact.
+FILO2, introduced by Accorsi and Vigo \cite{accorsi2024filo2}, addresses million-customer CVRP through selective vertex caching, adaptive neighborhood restriction, and ruin and recreate. Its optimization trajectory is single-threaded. Each iteration touches a small, spatially localized part of the solution. This locality suggests optimizing distant regions independently for short intervals, then regrouping to admit interactions across previous borders. Independence is an approximation about useful search interactions, not a property of the optimization problem.
 
-The decomposed pipeline constructs routes regionally and improves groups
-concurrently. Complete routes preserve feasible starting solutions;
-changing the spatial partition permits different routes to interact later.
-The implementation combines group-restricted GPU neighbors, persistent
-customer adaptation, annealing windows, and independent task seeds.
-Whether restricted cross-group moves are offset by faster search remains
-an experimental question; the full numerical comparisons below are pending.
+The CPU-oriented large-scale heuristics used as references here leave GPU search capacity unused. This observation does not extend to all VRP heuristics: GPU local search and genetic algorithms already exist. Our question is how to combine CPU and GPU search within a large-scale FILO2 pipeline on a workstation. Large groups preserve opportunities to redistribute capacity across many routes, whereas small groups permit compact GPU-resident search state. We assign these workloads to different processors.
+
+The contributions are:
+\begin{itemize}
+\item Route-based decomposition of FILO2 with randomly rotated, moving borders and CPU time slices proportional to group size.
+\item Warp-level GPU SISR: one warp per small group in shared memory, lane-parallel insertion and local-search evaluation, warp-uniform scalar execution, journaled undo, adaptive capacity penalties, and route-removal ruin.
+\item Heterogeneous rounds running CPU FILO2 CoreOpt and GPU SISR concurrently on disjoint groups, with a default GPU share of 35\%; on small instances, GPU search supplies an additional whole-solution replica. CPU cost recomputation and retained group incumbents give monotone improvement-round costs.
+\item An exact GPU engine for group-restricted $k$-nearest-neighbor ($k$-NN) queries, supporting construction and improvement.
+\item A documented 60\,s evaluation on 40 instances and a paired CPU-only ablation on 33 instances, with explicit statistical and cross-machine limitations.
+\end{itemize}
+
 \section{Related work}
-\citet{santini2023decomposition} distinguish route-based decomposition, which
-selects customers through subsets of incumbent routes, from path-based
-aggregation. Their experiments integrate decomposition into ALNS and hybrid
-genetic search (HGS), and favor route-based methods, particularly barycenter
-clustering. Our centroid partition belongs to this route-based family;
-recursive spatial bisection is the specific grouping rule used here.
+FILO \cite{accorsi2021filo} combines localized improvement, adaptive search restriction, and simulated annealing for large CVRP instances. FILO2 \cite{accorsi2024filo2} extends this approach to one million customers. We reuse its CPU RouteMin and CoreOpt components. The heterogeneous pipeline changes construction, decomposition, scheduling, and part of the improvement search; comparison with published FILO2 therefore measures the combined method.
 
-POPMUSIC repeatedly improves restricted portions of a large incumbent
-\citep{taillard2001popmusic}. The shared principle is partial optimization;
-the present implementation instead schedules disjoint groups in parallel
-and rebuilds their partition every round. HGS-CVRP is an established CVRP
-heuristic \citep{vidal2022hgs}; the route-decomposition experiments involving
-HGS are documented by \citet{santini2023decomposition}. We do not attribute
-this implementation's partition or state-transfer rules to the standalone
-HGS-CVRP implementation.
+SISR (Slack Induction by String Removals) \cite{christiaens2020sisr} removes adjacent customer strings and recreates a solution through greedy insertion with blinks. Our GPU implementation adopts these mechanisms, restricts insertion candidates to short neighbor lists, and adds bounded granular local search, journaled rollback, adaptive capacity penalties, and occasional whole-route removal. It is a SISR-based kernel rather than an unchanged implementation of the published algorithm. HGS-CVRP \cite{vidal2022hgs} combines genetic search with local improvement, including SWAP*, and provides a reference for adaptive management of infeasibility. Our penalty adaptation uses the same general principle, without implementing the HGS population or its full local search.
 
-GPU nearest-neighbor search predates this extension
-\citep{garcia2008knn}. Here the geometry is two-dimensional, and the code uses
-per-group uniform grids and bounded top-$k$ lists rather than storing a full
-pairwise distance matrix. The GPU supplies neighbor lists throughout the pipeline; the routing
-search in each group remains CPU code.
+Partial optimization has a long history, including POPMUSIC \cite{taillard2001popmusic}. Santini et al.\ \cite{santini2023decomposition} systematically investigate decomposition strategies for routing heuristics and identify effective route-based approaches. Our partition also retains complete routes and uses their centroids. The focus here is heterogeneous scheduling with different CPU and GPU group scales, proportional wall-time allocation, and repeated changes of partition borders.
+
+GPU routing acceleration predates this work. Schulz \cite{schulz2013gpu} studies device-side best-improvement 2-opt and 3-opt for a distance-constrained CVRP using a giant-tour representation. Abdelatti and Sodhi \cite{abdelatti2020gpu} implement a GPU genetic algorithm for CVRP with local search. Our design instead uses many independent small route-group searches, with candidate evaluation parallelized inside each warp while CPU cores search other customers. We make no claim of being the first GPU routing heuristic. GPU nearest-neighbor computation is also established \cite{garcia2008knn}; our engine specifically rebuilds exact neighborhoods restricted to changing groups.
 
 \section{Method}
-\subsection{Pipeline and regional construction}
-The default pipeline (\texttt{--decomp 1}) in \texttt{main.cpp}'s
-\texttt{run\_decomposed()} is regional Clarke--Wright, decomposed ROUTEMIN,
-then decomposed CoreOpt. It is available in builds without the legacy
-\texttt{TIMELIMIT} macro; the runtime \texttt{--time-limit} option works in
-this configuration. \texttt{--decomp 0} retains the original sequential
-pipeline. With decomposed ROUTEMIN enabled, instance loading creates only
-trivial self-neighbor lists: no global nearest-neighbor preprocessing is
-performed. The \texttt{--decomp-routemin 0} sequential-ROUTEMIN ablation
-retains global lists.
-
-Regional Clarke--Wright partitions one-customer routes into compact regions
-with target $\clip(\lfloor n/32\rfloor,2000,20000)$, where $n$ is the customer
-count. Each region independently obtains its nearest-customer lists
-(default 100 neighbors plus self), computes savings
-$c_{0i}+c_{0j}-\lambda c_{ij}$, sorts by decreasing saving then increasing
-local endpoint IDs, and greedily joins capacity-feasible route endpoints.
-These regional sorts and merge loops run concurrently; construction does
-not merge across regions. The regional construction target is independent
-of \texttt{--decomp-size}.
-
-A global first-fit-decreasing bin packing supplies a route-count target.
-Its bin count is a feasible packing, hence an upper bound on the minimum
-route count, not an optimality certificate. If fewer routes are targeted,
-ROUTEMIN partitions the incumbent routes and uses each group's own packing
-target. Each pass receives $40$ times \texttt{--routemin-iterations}
-(default $40\times1000$), allocated proportionally to group customer count
-with rounding and a one-iteration floor. In iteration mode, at most
-\texttt{--decomp-routemin} passes (default 8) run, stopping when a pass
-removes no routes or the global target is reached.
-
-For a positive whole-run limit $L$, ROUTEMIN runs at most one pass. Its
-available allowance is $A=0.30L-e$, with $e$ the elapsed whole-run time;
-it is skipped if $A\le0$. A group of $n_g$ customers receives a local slice
-$A\min(P,G)n_g/n$, starting immediately before its ROUTEMIN call, where
-$P$ is the worker count and $G$ the group count. These slices are an
-allocation rule, not a shared phase deadline. CoreOpt subsequently receives
-$H=\max(0.05,L-e-1.0-0.015L)$ seconds, reserving a margin for completion
-and output. Setup, an individual search iteration, and output are not
-preemptible, so this is not a strict whole-process real-time guarantee.
-
-\subsection{Rotated recursive bisection}
-Each partition draws an angle uniformly in $[0,\pi)$ and rotates the
-unweighted customer centroid of every complete route. Routes are weighted
-by customer count. A range is accepted when its weight is at most
-$\lfloor1.5s\rfloor$ or it contains one route. Otherwise it is sorted along
-the rotated axis of greatest centroid span ($x$ wins ties; route index
-breaks coordinate ties). With range weight $w$, the estimated number of
-parts is $p=\max(2,\lfloor(w+\lfloor s/2\rfloor)/s\rfloor)$; the left side
-accumulates whole routes up to $\lfloor w\lfloor p/2\rfloor/p\rfloor$,
-keeping both sides nonempty. Recursive bisection never cuts a route.
-
-For ROUTEMIN, the automatic target is recomputed each pass; for CoreOpt,
-it is fixed at phase entry. Given the current $m$ routes, it is
+\subsection{Problem and pipeline}
+Let $V=\{0,1,\ldots,n\}$, with depot 0, coordinates $(x_i,y_i)$, demands $q_i$, and homogeneous capacity $Q$. A feasible solution $\mathcal R$ covers every customer once, with route loads $L_r=\sum_{i\in r}q_i\le Q$. For the evaluated instances, arc cost is rounded Euclidean distance,
 \begin{equation}
- s=\max\left\{\clip(\lfloor n/32\rfloor,2000,20000),
-                 \lceil20n/\max(1,m)\rceil\right\}.
+ c_{ij}=\left\lfloor\sqrt{(x_i-x_j)^2+(y_i-y_j)^2}+0.5\right\rfloor,
+ \qquad C(\mathcal R)=\sum_{r\in\mathcal R}\sum_{(i,j)\in r}c_{ij},
 \end{equation}
-A positive \texttt{--decomp-size} overrides this rule. The route-size term
-can exceed 20,000; neither the target nor the stopping threshold is a hard
-size cap. New rotations allow different interactions in later rounds,
-without guaranteeing that every pair of routes meets.
+including each route's outgoing and return depot arcs. Objectives below are in instance cost units, not an assumed physical distance unit.
 
-\subsection{Subinstances and lazy neighbor lists}
-Each subinstance keeps the original depot and capacity, with customer local
-IDs assigned in route order. Set $N_g=n_g+1$,
-$K_g=\max(1,\min(K,N_g))$ and $h_g=\min(N_g,K_g,q+1)$, where defaults are
-$K=1500$ and $q=25$. Short granular lists of length $h_g$ are built eagerly
-by group-restricted GPU queries or the exact CPU grid in
-\texttt{knn/PointGrid.hpp}; the local depot row always uses the CPU grid.
-There is no filtering of global lists. A CPU grid is built for every
-subinstance even when GPU short lists are available. Long lists are
-materialized on first access on the CPU: they contain the exact $K_g$
-nearest vertices, with only the first 256 entries guaranteed sorted under
-the default prefix setting (the remainder has unspecified order).
+Figure~\ref{fig:pipeline} summarizes the time-limited pipeline. The implementation reserves $1+0.015H$ seconds for final-round overrun and output when the whole-run budget is $H$ seconds. This is practical time management, not a hard-real-time guarantee.
 
-\subsection{GPU neighbor engine}
-\texttt{cuda/CudaGroupKnn.cu} keeps coordinates resident on the device for
-the run. Each query uploads group assignments and rebuilds a separate
-uniform grid per group. Device kernels compute bounding boxes and
-populations; the host derives grid parameters and uploads them. The
-implemented cell-width rule targets occupancy 0.25, with a cap on resolution
-along thin dimensions. Device kernels compute cell keys, CUB radix sort
-orders key--vertex pairs, and binary searches locate cell offsets.
-One thread per grouped customer searches expanding square rings. For
-$k\le32$, an unrolled insertion list holds top-$k$ candidates in registers;
-for larger $k$, the list uses local memory. The depot is offered explicitly
-for ROUTEMIN/CoreOpt queries and is excluded from regional Clarke--Wright
-queries. Search stops only when the worst retained squared distance is
-strictly below a conservative bound on unvisited cells, preserving exact
-distance ties. Ordering is squared distance, self first on a tie, then
-vertex ID. Rows of global IDs are copied to pinned host memory and mapped
-to local IDs. Defaults request $k=26$ for granular lists and $k=101$ for
-regional construction; effective lengths shrink for small groups. CPU
-grids replace unavailable, disabled, unsupported, or failed GPU queries.
-GPU ties use global IDs, while local CPU grids use local IDs, so equal-distance
-ordering need not agree after a group's IDs are remapped.
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[every node/.style={font=\small},box/.style={draw,align=center,text width=10.8cm,minimum height=0.85cm}]
+\node[box] (a) at (0,0) {Read instance; regional Clarke--Wright construction\\CPU workers; group-restricted GPU $k$-NN};
+\node[box] (b) at (0,-1.4) {Decomposed RouteMin on large CPU groups\\Budget through 30\% of whole-run time; GPU search idle};
+\node[box] (c) at (0,-3.0) {Repeated moving-border partitions and concurrent search\\CPU: FILO2 CoreOpt ($\sim$65\%); GPU: warp SISR ($\sim$35\%)};
+\node[box] (d) at (0,-4.5) {Retain feasible incumbents; recompute GPU costs on CPU\\Merge non-worsening results; write solution};
+\draw[->] (a) -- (b); \draw[->] (b) -- (c); \draw[->] (c) -- (d);
+\draw[->] (d.east) -- ++(0.55,0) |- (c.east);
+\end{tikzpicture}
+\caption{Time-limited pipeline. Percentages describe customer allocation in disjoint mode; replicas are used on small instances. The loop continues while improvement time remains.}
+\label{fig:pipeline}
+\end{figure}
 
-\subsection{CoreOpt budgets, replicas, and annealing}
-At phase entry, let $G_0$ be the first partition's group count. A positive
-\texttt{--replicas} fixes the replicas per group; otherwise
-$b=\max(1,\lfloor P/G_0\rfloor)$ is fixed for the phase. Each replica starts
-from the same incoming group solution and customer state, with a distinct
-seed. Tasks are dispatched largest-group first through an atomic index to
-at most $\min(P,bG)$ workers, including the calling thread. After all tasks
-finish, each group keeps its lowest-cost replica; improvements smaller
-than $10^{-9}$ do not replace the earlier replica. Routes merge in group
-order, and only the winner's customer state is written back.
+\subsection{Partitioning and regional construction}
+Each route is represented by the arithmetic mean of its customer coordinates, weighted by customer count. Recursive bisection operates in a randomly rotated frame, splitting along the axis of greatest centroid span. Complete routes are assigned to either side according to their weights. A range stops splitting when its weight is at most $\lfloor1.5s\rfloor$ or only one route remains, where $s$ is the target group size. A fresh rotation changes the borders each round, permitting new interactions without guaranteeing that every pair of routes meets.
 
-Without a positive time limit, let $I$ be the requested iterations and
-$\rho=I/(n+1)$. A positive \texttt{--decomp-rounds} fixes $R$; otherwise
+With $m$ current routes, the default CPU target is
 \begin{equation}
-R=\begin{cases}
-\clip(\rnd(\rho n/2000),5,50),&b>1,\\
-\clip(\rnd(\rho\min(s,n)/300),4,200),&b=1.
-\end{cases}
+ s=\max\left\{\clip\bigl(\lfloor n/32\rfloor,2000,20000\bigr),
+                 \left\lceil20n/\max(1,m)\right\rceil\right\}.
 \end{equation}
-Each replica of group $g$ receives
-\begin{equation}\label{eq:budget}
- I_g=\max(1,\rnd(\rho n_g/R)),\qquad B_g=\rho N_g.
+Thus 20,000 customers caps the first term, not the final group size. Long routes and the minimum-route-count term can produce larger groups. RouteMin recomputes this target each pass; CoreOpt fixes it at phase entry. Each group defines a subinstance with the original depot and capacity.
+
+Construction partitions singleton routes into compact regions, with target $\clip(\lfloor n/32\rfloor,2000,20000)$. CPU workers independently execute Clarke--Wright savings, using exact in-region neighbor lists and sorting savings under a deterministic total order. This avoids a global savings sort and global long neighbor lists. Construction omits cross-region merges; later partitions can bring previously separated routes together.
+
+\subsection{CPU route minimization}
+RouteMin attempts to reduce vehicle count before cost improvement. A greedy first-fit-decreasing bin-packing estimate supplies its route-count target globally and within groups; it is not a certificate of minimum vehicle count. In time mode the default allocation ends nominally at 30\% of whole-run time, including earlier phases. RouteMin is skipped if this allocation has already been consumed. One decomposed pass receives an iteration ceiling of 40 times the base RouteMin budget, distributed proportionally to customer count, together with time slices. With $G$ groups and $P$ workers, group $g$ receives $h\min(P,G)n_g/n$ seconds from its task start, where $h$ is the remaining RouteMin allocation. Setup and deadline granularity can cause overrun; the 30\% setting is a budget policy.
+
+Removing a route may require spare capacity spread over many other routes and a long dependent sequence of moves. We therefore run FILO2 RouteMin on large CPU groups, typically targeting up to 20,000 customers before the route-size adjustment, rather than the small groups fitting one GPU warp. GPU SISR search is idle during this phase, although GPU neighbor queries can assist setup. RouteMin prioritizes route count and lies outside the monotone cost guarantee for subsequent improvement rounds.
+
+\subsection{Heterogeneous improvement rounds}
+Let $H_c$ denote CoreOpt's available time. Nominal round duration is $\ell_0=\clip(H_c/10,0.25,15)$ seconds, shortened near the end. The automatic replica count is $b=\max(1,\lfloor P/G_0\rfloor)$, where $G_0$ is the first partition's group count; it remains fixed for the phase. Algorithm~\ref{alg:hetero} describes both scheduling modes.
+
+When $b=1$ and $G>1$, shuffled whole groups go to the GPU until at least $fn$ customers are selected, with $f=0.35$ by default. The realized share can consequently exceed 35\%. The GPU repartitions the union of these groups internally; CPU and GPU customer sets remain disjoint. When $b>1$ or $G=1$, the GPU instead starts from the whole incumbent and competes with the merged CPU result as an extra replica.
+
+For $G_c$ CPU groups containing $n_c$ customers, one replica of group $g$ receives
+\begin{equation}\label{eq:slice}
+ \tau_g=\max\left\{10^{-3},\min\left(\ell,
+ \ell\min(P,bG_c)\frac{n_g}{bn_c}\right)\right\}\quad\text{seconds}.
 \end{equation}
-$B_g$ controls adaptive sparsification, not the call's iteration count.
-Before rounding, the sum over rounds and groups is $In/(n+1)$ per replica;
-replication multiplies search work by $b$. Floors, rounding, and groups
-with fewer than two customers change actual executed totals.
-
-In time-limited mode, the nominal round duration is
-$d=\clip(H/10,0.25,15)$ seconds. The pilot allocates 0.02 iterations per
-customer; subsequent rounds use the latest measured throughput $v$ times
-$\ell=\min(d,H-e_c)$, where $e_c$ is elapsed CoreOpt time. The pilot uses
-$\ell=d$. A later round is omitted when less than $0.15d$ remains.
-Throughput is executed iterations divided by $bn$ and task-dispatch wall
-time; that timer includes local setup and optimization but excludes
-partitioning and the shared GPU query. Each call receives
-$I_g=\max(1,\rnd(v\ell n_g))$ and $B_g=vHN_g$ after the pilot
-(the pilot uses $B_g=0.2N_g$). Tasks starting after the phase deadline keep
-the incoming routes. CoreOpt checks that same hard deadline every 16
-iterations; setup and an ongoing iteration may overrun it.
-
-The initial temperature $T_0$ is the mean of $n+1$ sampled global vertex-pair
-costs times 0.1 by default, and $T_f=0.01T_0$. A call geometrically cools
-between $T(a)=T_0(T_f/T_0)^a$ and $T(c)$ over its allocated iterations.
-Iteration mode uses $a=r/R,c=(r+1)/R$; time mode uses clipped elapsed and
-predicted round-end fractions $e_c/H,(e_c+\ell)/H$. This assigns a time-based
-window per call, rather than updating temperature from the clock at each
-iteration.
-
-Within each replica, sequential ruin and recreate is followed by composed
-randomized neighborhood descent (22 operators followed by EJCH) and
-simulated-annealing acceptance against the working reference cost.
-Global customer arrays initialize $\gamma=0.25$, its counter to zero, and
-$\omega=\max(1,\lceil\log(n+1)\rceil)$. Winning replicas carry these arrays
-across rounds, excluding the shared depot. Best improvements reset touched
-customers' $\gamma$ and counters; sustained non-improvement can double
-$\gamma$ up to one, using threshold
-$\lceil\delta B_g\bar a/N_g\rceil$, with default $\delta=0.5$ and local
-mean accessed-vertex count $\bar a$. Shaking sizes $\omega$ retain FILO2's
-adaptive updates. Working trajectories, acceptance references, and running
-means restart at each call. Every call retains the incoming solution as
-its initial best, so concatenating group bests gives
-$C^{r+1}\le C^r$ (asserted within $10^{-6}$), although annealing may accept
-worse working solutions. No moves cross groups within a round.
+Slices begin with each task's optimization, avoiding starvation of later waves by a shared round deadline. An overall CoreOpt deadline still applies. A large iteration ceiling is a safety bound in time mode. Measured CPU throughput informs FILO2's adaptive sparsification budget rather than determining time slices.
 
 \begin{algorithm}[t]
-\caption{One CoreOpt round in time-limited mode}
-\label{alg:round}
+\caption{Time-limited heterogeneous improvement}
+\label{alg:hetero}
 \begin{algorithmic}[1]
-\Require Routes $\mathcal R$, customer state $A$, round $r$, target $s$,
- replicas $b$, phase budget $H$, deadline $D$, throughput $v$, nominal duration $d$
-\State Read phase elapsed time $e_c$; stop if exhausted or ($r>0$ and $H-e_c<0.15d$)
-\State $\ell\gets d$ for the pilot, otherwise $\min(d,H-e_c)$
-\State $\alpha\gets0.02$ for the pilot or unavailable throughput, otherwise $v\ell$
-\State $\beta\gets vH$ if $v>0$, otherwise $10\alpha$
-\State Assign SA window $[T(e_c/H),T((e_c+\ell)/H)]$, clipping fractions to $[0,1]$
-\State Partition complete routes with a fresh seeded rotation; assign local maps
-\State Query GPU granular rows if available; start task-dispatch timer
-\ForAll{group--replica tasks in parallel, largest groups first}
-  \If{current time $\ge D$}
-    \State Keep incoming group routes and leave its state untouched
+\Require Feasible routes $\mathcal R$, customer adaptation $A$, workers $P$, deadline $D$, GPU share $f>0$
+\State Fix CPU target $s$ and replica count $b$ from the initial partition
+\While{enough phase time remains}
+ \State Set round duration $\ell$ and annealing window from elapsed phase time
+ \State Partition complete routes with a fresh rotation into groups $\mathcal G$
+ \State Start asynchronous granular neighbor query for CPU subinstances
+ \If{$b=1$ and $|\mathcal G|>1$}
+  \State Shuffle groups; select $\mathcal G_u$ with at least $fn$ customers
+  \State Launch GPU SISR on routes in $\mathcal G_u$ for $0.97\ell$ seconds
+  \State $\mathcal G_c\gets\mathcal G\setminus\mathcal G_u$
+ \Else
+  \State Launch GPU SISR on $\mathcal R$ as an extra whole-solution replica
+  \State $\mathcal G_c\gets\mathcal G$
+ \EndIf
+ \ForAll{CPU group--replica tasks in parallel}
+  \If{current time is before $D$}
+   \State Build private subinstance; gather customer adaptation $A_g$
+   \State Run CoreOpt with slice~\eqref{eq:slice}, annealing window, and deadline $D$
+   \State Save best routes and customer adaptation
   \Else
-    \State Build private subinstance and gather $A_g$
-    \State Seed RNG by user seed, $r+1$, and $1024g+\text{replica}$
-    \State Run CoreOpt with $I_g=\max(1,\rnd(\alpha n_g))$, $B_g=\beta N_g$, SA window, and deadline $D$
-    \State Save best routes, final adaptive state, and executed iterations
+   \State Keep incoming group routes and customer adaptation
   \EndIf
-\EndFor
-\State Select cheapest replica per group; scatter winner's customer state
-\State Merge winning routes in group order (non-increasing objective)
-\State $v\gets(\text{all executed task iterations})/(bn\,\text{task-dispatch wall seconds})$
-\State \Return routes, state, and updated throughput
+ \EndFor
+ \State Keep cheapest CPU replica per group and scatter its adaptation
+ \State Await GPU result, retained only after CPU cost recomputation
+ \If{disjoint mode}
+  \State Merge CPU group winners and GPU routes
+ \Else
+  \State Keep cheaper of merged CPU result and GPU replica
+ \EndIf
+ \State Update measured throughput; retain $C(\mathcal R^{\rm new})\le C(\mathcal R)$
+\EndWhile
+\State \Return $\mathcal R$
 \end{algorithmic}
 \end{algorithm}
 
-Partition and search generators use deterministic mixed seeds. Iteration
-mode is independent of worker scheduling for fixed replica count, input,
-backend, and software environment. Automatic replicas depend on thread
-count; time-limited runs also depend on speed and scheduling.
+CPU CoreOpt retains FILO2's ruin and recreate, local search with 23 operators, and simulated annealing. Calls follow windows of the global geometric cooling schedule. Per-customer $\gamma$, its adaptation counter, and shaking size $\omega$ are gathered into subinstances and scattered from winning CPU replicas across rounds. Working trajectories restart each call; GPU search has separate adaptation and does not update these CPU arrays. Mixed seeds identify rounds, groups, and replicas. Time-limited trajectories depend on speed and scheduling; GPU SISR is used only in time-limited mode.
+
+Each CPU call includes the incoming group solution in its best-so-far set. GPU search also starts from the input and replaces a group only when CPU recomputation shows strictly lower cost. Additivity over disjoint routes gives $C(\mathcal R^{r+1})\le C(\mathcal R^r)$, although annealing may accept worse working solutions. Whole-solution replica selection preserves the same property. This protects incumbents, without guaranteeing quality relative to unrestricted sequential search.
+
+\subsection{Warp-level GPU SISR}
+\paragraph{Groups and memory.}
+GPU routes are repartitioned with initial target $\max(256,4\bar a)$ customers, where $\bar a$ is integer mean route length. This encourages several routes per group without imposing a hard four-route minimum. The target is reduced if the largest group does not fit shared memory; an indivisible long route can prevent a feasible layout, leaving that input unchanged. Repartitioning is nominally every 1.5\,s within a call, with a remaining-time adjustment near its end. Replicas fill resident warp slots when few groups exist.
+
+One CUDA block consists of one 32-lane warp per group--replica task. A group with $m_g$ customers reserves $S=\min(m_g,R_g+2+\lfloor R_g/2\rfloor)$ route sentinels, where $R_g$ is its incoming route count. Set $N=1+m_g+S$, including the depot and sentinels. Routes are doubly linked lists, each through a depot-position sentinel; unused sentinels permit new routes. Table~\ref{tab:shared} gives the shared-memory allocation, totaling
+\begin{equation}
+ B(N,S)=16\left\lceil\frac{28N+8S+4096}{16}\right\rceil\ \text{bytes}.
+\end{equation}
+Journal entries encode two 14-bit IDs and an operation type, limiting $N$ to 16,383 in addition to hardware shared-memory constraints. Current and best successor arrays persist in global memory across launches. The read-only neighbor table also remains in global memory, allocating 32 four-byte IDs (128 bytes) per packed node.
+
+\begin{table}[ht]
+\centering\small
+\caption{Shared memory per warp before final alignment. Nodes include customers, depot, and sentinels.}
+\label{tab:shared}
+\begin{tabular}{lr}
+\toprule
+State & Bytes\\
+\midrule
+Two float coordinates & $8N$\\
+Demand and prefix load (32-bit) & $8N$\\
+Next, previous, route, position, two marks (16-bit) & $12N$\\
+Route loads, sizes, free-sentinel stack & $8S$\\
+Removed list and scratch ($3\times64$ integers) & 768\\
+Local-search queue (256 integers) & 1024\\
+Undo journal (512 integers) & 2048\\
+Dirty-route list (128 shorts) & 256\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Execution and moves.}
+All lanes execute scalar logic with identical scalar values and random state, including identical shared-memory updates. This warp-uniform execution avoids a controller lane serializing the trajectory with repeated broadcasts. Lane-parallel sections evaluate candidates, rank removed customers, or refresh independent route metadata; warp synchronization separates these sections. It does not eliminate memory latency or parallelize every route traversal.
+
+On the first launch, the kernel records the feasible input and performs an initial local-search descent over all customers in queue-sized chunks, without journaled undo. Subsequent launches reload the working state; the best feasible state is retained separately.
+
+Each iteration removes strings around a random customer, using contiguous and split-string variants, with at most 64 removed customers. Recreate orders them randomly, by decreasing demand, or by increasing/decreasing depot distance. For each removed customer, lane $j>0$ evaluates the edges before and after its $j$th neighbor in a 32-entry list (self occupies lane 0). Each position is skipped with probability 0.01, the blink mechanism. A shuffle reduction chooses the cheapest penalized insertion with deterministic tie breaking. Free sentinels support opening routes.
+
+Local search starts from reinserted customers and follows a bounded queue around changes. Each lane considers five move types with its neighbor: relocate after, relocate before, exchange two customers in different routes, inter-route 2-opt* exchanging tails, and intra-route 2-opt reversing a segment. The best improving penalized move across lanes is applied. Prefix loads and positions support evaluation; touched-route metadata is refreshed. The move budget after recreate is $4n_{\rm rem}+16$, further bounded by queue and journal capacity.
+
+\paragraph{Infeasibility and rollback.}
+The working objective is
+\begin{equation}
+ F_\beta(\mathcal R)=\widetilde C(\mathcal R)+\beta E(\mathcal R),
+ \qquad E(\mathcal R)=\sum_{r\in\mathcal R}\max(0,L_r-Q).
+\end{equation}
+Here $\widetilde C$ uses rounded distances from depot-relative float coordinates and an approximate hardware square root, accumulated in 64-bit integers. Initial penalty is scaled by mean arc cost and customers per unit demand. Every 100 iterations, the per-task floating penalty state increases to $1.25\beta+1$ if more than 50 iterations ended infeasible, decreases to $0.85\beta$ if fewer than 15 did, and otherwise stays fixed. It is clipped to $[1,10^7]$ and converted to an integer for evaluation. The target infeasible fraction is thus 15--50\%.
+
+With probability 0.1, ruin attempts to remove the lightest route among eight customer-based samples. It falls back to string removal if unsuitable, including a route with more than 64 customers or only one remaining route. Recreate then uses decreasing demand and suppresses the normal preference for a new route; fallback opening remains possible if no insertion candidate exists. This encourages spare-capacity redistribution without guaranteeing route elimination.
+
+The combined ruin, recreate, and local search is accepted when
+\begin{equation}
+ F_\beta(\mathcal R')-F_\beta(\mathcal R)<-T\log U,
+ \qquad U\sim\operatorname{Uniform}(0,1).
+\end{equation}
+Rejected iterations are undone through a journal of inverse operations rather than a full-solution copy. Journal limits can also reject an iteration. Only feasible improvements ($E=0$) update the best successor array. Default initial GPU temperature is 0.05 times input mean arc cost, with final temperature 1\% of that value; calls use their elapsed-phase cooling window.
+
+\paragraph{Waves, launches, and host check.}
+Occupancy is estimated using the largest group's shared-memory requirement. If $T_u$ tasks exceed $W$ resident warp slots, the search duration is divided by $\lceil T_u/W\rceil$ waves so tasks receive equal nominal time. Calls are divided into nominal launches of at most 0.5\,s, preserving current routes, feasible best, random state, and penalty adaptation. This is a budget: setup, an ongoing iteration, and scheduling overhead can make measured launch time exceed 0.5\,s.
+
+The host reconstructs the best GPU replica per group and recomputes candidate and input costs using double-precision coordinates and rounded Euclidean arcs. Only a strictly cheaper candidate replaces the input. This exact CPU check is relative to the CPU cost convention; the acceptance routine does not independently revalidate coverage and capacity. Feasibility comes from the representation and feasible-best rule, while reported final solutions were checked separately by the validator. Float evaluation may miss or misrank improvements, but cannot force acceptance of a CPU-measured cost increase.
+
+\subsection{Exact group-restricted GPU neighbors}
+The engine stores double-precision coordinates on the device. Each query uploads current group assignments and builds a uniform grid per group, adapting to local density. Kernels compute bounding boxes and populations; the host derives grid parameters. CUB radix sort orders cell-key--vertex pairs, and binary searches establish cell offsets. One thread per grouped customer searches expanding square rings. An unrolled best-$k$ list resides in registers for $k\le32$; larger queries use a local-memory array.
+
+Expansion stops only when the worst retained squared distance is strictly below a conservative lower bound for unvisited cells, preserving ties. Ordering is squared distance, self first, then vertex ID. The depot can be offered explicitly without placement in a grid. Exactness concerns group-restricted geometric neighbors, not exhaustive optimization or rounded-cost tie ordering.
+
+CPU subinstances eagerly request short granular rows, normally 26 entries, with background queries overlapping CPU setup in time mode. CPU grids provide fallback queries and lazily materialize long lists of up to 1500 vertices. These contain the exact nearest set, with only the first 256 entries required to be sorted by default. Regional savings normally requests 101 entries. GPU SISR consumes 32-entry rows directly on the device after conversion to local IDs. GPU global-ID and CPU local-ID tie breaking can yield different trajectories after remapping. Group restriction avoids storing long global neighbor lists for every customer.
 
 \section{Experimental setup}
-The README's development machine is an AMD Ryzen 7 7735HS (8 cores,
-16 threads), NVIDIA GeForce RTX 4070 Laptop GPU (8 GB), Windows 11,
-MSVC 2022, and CUDA 13.3. Compiler flags, host memory, driver version,
-power profile, and repository revision for a full evaluation remain \TBD.
-No new experiments were run for this revision.
+The recorded experiments use the generated single-file solver \texttt{cudacvrp.cu}, an AMD Ryzen 7 7735HS (8 cores, 16 threads), an NVIDIA GeForce RTX 4070 Laptop GPU with 8\,GB memory, Windows 11, and MSVC 2022 with CUDA 13. The command-line whole-run limit is 60\,s, including instance reading and allowance for output. Tables reproduce \texttt{cudacvrp/RESULTS.md}; no new experiments were run for this draft. Each hybrid run uses seed 0, once per instance. All 40 final solutions were checked by \texttt{tools/validate\_solution.py}.
 
-The planned evaluation covers X \citep{uchoa2017instances}, Belgian B
-\citep{arnold2019large}, and Italian I instances \citep{accorsi2024filo2};
-subsets and seed counts are \TBD. Customer count excludes the depot in
-file \texttt{DIMENSION}. Archived short ($10^5$ iterations) and long
-($10^6$ iterations) FILO2 runs are quality references; their published
-timings were obtained on a different machine and cannot establish
-same-machine speedup. Define gap as $100(C-C_{\rm ref})/C_{\rm ref}$ against
-a frozen, dated BKS snapshot; preserve negative gaps and report seed
-variability and aggregation rules.
+The evaluation covers set I (20 Italian instances, approximately 20,000--1,000,000 customers) \cite{accorsi2024filo2}, set B (ten Belgian instances, approximately 3,000--30,000 customers) \cite{arnold2019large}, and the ten largest X instances (conventionally described as sizes 819--1000) \cite{uchoa2017instances}. Our notation $n$ excludes the depot: CVRPLIB filenames encode total vertices, so X-n819 has 818 customers. We retain the conventional 819--1000 subset description but distinguish it from exact customer counts.
 
-Compare \texttt{--decomp 0} and the default decomposed pipeline with paired
-seeds. The full-pipeline comparison changes construction and ROUTEMIN as
-well as CoreOpt; it does not isolate CoreOpt parallelism. For iteration-mode
-thread scaling at $P=1,2,4,8,16$, fix \texttt{--replicas} (e.g., 1), target,
-round count, and backend. Evaluate automatic replicas separately. Use
-\texttt{--time-limit} for decomposed equal-time runs, recording achieved
-whole-run time; the sequential pipeline does not implement this runtime
-whole-run option, so its work budget must be calibrated separately.
+References are FILO2's published mean objectives over ten seeds on its authors' machine. Short means 100,000 CoreOpt iterations; long means 1,000,000. Published short times range from 66 to 600\,s and long times from 690 to 7,990\,s (approximately 8,000\,s). These are reference quality/time observations, not paired equal-hardware measurements. Best known solution (BKS) gaps are provided only for I, using the BKS values underlying the repository results.
 
-Defaults are $I=100000$, $K=1500$, $q=25$, cache history 50,
-\texttt{--routemin-iterations 1000}, tolerance 0.01,
-\texttt{--decomp-routemin 8}, automatic target/rounds/replicas, hardware
-worker count for nonpositive \texttt{--threads}, and GPU enabled in CUDA
-builds. Record replica count, actual iterations (including losing replicas),
-rounds, route count, objective, phase wall times, GPU query time, long-list
-materializations, and end-to-end time. Setup and optimization statistics
-sum thread time across tasks, including replicas; GPU query and phase wall
-times are elapsed times. Ablate \texttt{--gpu 0/1}, sequential ROUTEMIN,
-and replicas explicitly, checking tie effects and validating final routes.
-All full-benchmark Results tables remain pending.
+For reference objective $C_{\rm ref}$, define
+\begin{equation}\label{eq:gap}
+ \Delta_{\rm ref}=100\frac{C-C_{\rm ref}}{C_{\rm ref}}\ \%.
+\end{equation}
+Negative values favor the hybrid. BKS gaps use the same formula and are not certified optimality gaps. Counts use strict objective improvements, including differences whose percentages round almost to zero. The CPU-only ablation uses the same binary and \texttt{--gpu-share 0}, disabling GPU SISR while retaining the GPU neighbor backend when available. It isolates adding heterogeneous search, not all GPU functionality.
+
 \section{Results}
-All cells marked \TBD\ await measurements. Equal nominal iterations isolate
-budgeted search behavior only approximately; local iteration costs differ.
-Equal-time quality addresses the practical tradeoff, while scaling and
-size sensitivity distinguish concurrency from changed search restrictions.
+\subsection{Comparison with published FILO2 means}
+Table~\ref{tab:summary} gives strict improvement counts. The hybrid improves on 38 of 40 short means and 18 of 40 long means. On I, it improves on every short mean and half of the long means. All I-set BKS gaps are positive, from 0.084\% to 0.685\% in the detailed table (0.08--0.69\% rounded); no new BKS is reported.
 
 \begin{table}[ht]
-\centering\small
-\caption{Equal nominal iterations. Gap is in percent; time is end-to-end seconds.
-Actual iteration totals must accompany the completed table.}
-\begin{tabular}{llrrrr}
+\centering
+\caption{Strict improvements over published FILO2 means. Hybrid: one seed, nominal 60\,s whole-run budget; FILO2: ten-seed means on another machine.}
+\label{tab:summary}
+\begin{tabular}{lrrr}
 \toprule
-Set & Budget & Sequential gap & Decomposed gap & Seq. time & Decomp. time\\
+Set & Instances & Better than short & Better than long\\
 \midrule
-X & $10^5$ & \TBD & \TBD & \TBD & \TBD\\
-B & $10^5$ & \TBD & \TBD & \TBD & \TBD\\
-I & $10^5$ & \TBD & \TBD & \TBD & \TBD\\
-I & $10^6$ & \TBD & \TBD & \TBD & \TBD\\
+I & 20 & 20 & 10\\
+B & 10 & 9 & 2\\
+X (ten largest) & 10 & 9 & 6\\
+\midrule
+Total & 40 & 38 & 18\\
 \bottomrule
 \end{tabular}
 \end{table}
 
+Table~\ref{tab:i} preserves I-set full objectives, recorded times, and reported gaps. Lazio reaches 3,148,283,727 in 58.9\,s, compared with 3,157,820,282 in 532\,s for the published short mean and 3,149,753,751 in 3,938\,s for the long mean. Differences are $-0.302\%$ and $-0.047\%$, with a 0.092\% BKS gap. These observations indicate a useful quality/time operating point, without establishing hardware-normalized speedup. Tables~\ref{tab:b} and~\ref{tab:x} give compact B and X comparisons.
+
+Tabulated times are wall-clock times of complete runs, reading the instance included: 57.9--58.9\,s across all 40 instances, below the nominal 60\,s budget.
+
+\begin{table}[p]
+\centering\scriptsize
+\caption{Set I: exact objectives, recorded hybrid time, and relative differences (percent). Short and long are published FILO2 ten-seed means; BKS gaps use the repository reference values.}
+\label{tab:i}
+\setlength{\tabcolsep}{3pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrrr}
+\toprule
+Instance & Ours & $t$ (s) & Short & $\Delta_s$ & Long & $\Delta_l$ & BKS gap\\
+\midrule
+Lazio & 3,148,283,727 & 58.9 & 3,157,820,282 & -0.302 & 3,149,753,751 & -0.047 & 0.092\\
+Marche & 422,461,763 & 58.5 & 423,403,790 & -0.222 & 421,587,454 & +0.207 & 0.470\\
+Molise & 111,418,184 & 58.3 & 111,643,613 & -0.202 & 111,359,951 & +0.052 & 0.210\\
+Puglia & 1,474,151,670 & 58.7 & 1,486,618,679 & -0.839 & 1,475,697,589 & -0.105 & 0.639\\
+Umbria & 546,088,104 & 58.4 & 547,068,975 & -0.179 & 546,182,152 & -0.017 & 0.106\\
+Veneto & 1,053,907,266 & 58.7 & 1,057,909,823 & -0.378 & 1,053,574,481 & +0.032 & 0.325\\
+Abruzzo & 312,817,775 & 58.5 & 313,994,365 & -0.375 & 312,584,912 & +0.074 & 0.355\\
+Liguria & 1,428,715,065 & 57.9 & 1,429,243,977 & -0.037 & 1,427,355,675 & +0.095 & 0.163\\
+Sicilia & 1,780,241,109 & 58.8 & 1,798,253,486 & -1.002 & 1,785,366,437 & -0.287 & 0.337\\
+Toscana & 1,086,829,911 & 58.9 & 1,092,806,631 & -0.547 & 1,088,042,729 & -0.111 & 0.222\\
+Calabria & 1,968,253,964 & 58.5 & 1,972,412,830 & -0.211 & 1,967,293,939 & +0.049 & 0.183\\
+Campania & 393,663,392 & 58.5 & 395,828,429 & -0.547 & 393,318,063 & +0.088 & 0.460\\
+Piemonte & 2,629,696,706 & 58.6 & 2,635,899,036 & -0.235 & 2,631,386,495 & -0.064 & 0.086\\
+Sardegna & 833,376,280 & 58.5 & 841,230,622 & -0.934 & 834,362,989 & -0.118 & 0.657\\
+Lombardia & 1,341,660,364 & 58.9 & 1,349,887,604 & -0.609 & 1,344,470,798 & -0.209 & 0.131\\
+Basilicata & 176,549,916 & 58.3 & 176,931,738 & -0.216 & 176,163,556 & +0.219 & 0.527\\
+Valle-D-Aosta & 21,697,654 & 58.2 & 21,741,218 & -0.200 & 21,707,317 & -0.045 & 0.084\\
+Emilia-Romagna & 5,410,076,491 & 58.8 & 5,418,251,005 & -0.151 & 5,410,452,732 & -0.007 & 0.086\\
+Trentino-Alto-Adige & 102,761,993 & 58.2 & 102,997,870 & -0.229 & 102,466,872 & +0.288 & 0.685\\
+Friuli-Venezia-Giulia & 417,753,149 & 58.5 & 418,296,247 & -0.130 & 416,839,284 & +0.219 & 0.468\\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[htbp]
+\centering\scriptsize
+\caption{Set B: objectives, recorded hybrid time, and differences from FILO2 short/long means (percent). BKS gaps are not supplied in the results file.}
+\label{tab:b}
+\setlength{\tabcolsep}{3pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrr}
+\toprule
+Instance & Ours & $t$ (s) & Short & $\Delta_s$ & Long & $\Delta_l$\\
+\midrule
+Ghent1 & 470,799 & 58.2 & 472,626 & -0.386 & 470,805 & -0.001\\
+Ghent2 & 260,298 & 58.2 & 261,544 & -0.476 & 258,808 & +0.576\\
+Leuven1 & 193,439 & 58.3 & 193,656 & -0.112 & 193,240 & +0.103\\
+Leuven2 & 112,388 & 58.3 & 112,342 & +0.041 & 111,745 & +0.575\\
+Antwerp1 & 478,376 & 58.2 & 479,775 & -0.292 & 478,473 & -0.020\\
+Antwerp2 & 294,129 & 58.2 & 294,491 & -0.123 & 292,504 & +0.555\\
+Brussels1 & 504,118 & 58.2 & 506,825 & -0.534 & 503,657 & +0.092\\
+Brussels2 & 349,374 & 58.2 & 352,084 & -0.770 & 347,378 & +0.575\\
+Flanders1 & 7,264,526 & 58.2 & 7,292,741 & -0.387 & 7,262,746 & +0.025\\
+Flanders2 & 4,432,503 & 58.2 & 4,466,280 & -0.756 & 4,400,277 & +0.732\\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[htbp]
+\centering\scriptsize
+\caption{Set X: objectives, recorded hybrid time, and differences from FILO2 short/long means (percent). BKS gaps are not supplied in the results file.}
+\label{tab:x}
+\setlength{\tabcolsep}{3pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrr}
+\toprule
+Instance & Ours & $t$ (s) & Short & $\Delta_s$ & Long & $\Delta_l$\\
+\midrule
+X-n856-k95 & 89,023 & 58.2 & 89,112 & -0.100 & 89,026 & -0.003\\
+X-n876-k59 & 99,532 & 58.2 & 99,764 & -0.233 & 99,523 & +0.009\\
+X-n895-k37 & 54,193 & 58.2 & 54,190 & +0.005 & 54,036 & +0.290\\
+X-n957-k87 & 85,529 & 58.2 & 85,560 & -0.036 & 85,544 & -0.017\\
+X-n979-k58 & 119,363 & 58.2 & 120,173 & -0.674 & 119,174 & +0.158\\
+X-n1001-k43 & 72,652 & 58.2 & 72,832 & -0.247 & 72,548 & +0.143\\
+X-n819-k171 & 158,347 & 58.2 & 159,324 & -0.613 & 159,001 & -0.411\\
+X-n837-k142 & 193,927 & 58.2 & 194,675 & -0.384 & 194,308 & -0.196\\
+X-n916-k207 & 329,330 & 58.2 & 331,360 & -0.613 & 330,450 & -0.339\\
+X-n936-k151 & 133,108 & 58.2 & 133,949 & -0.628 & 133,424 & -0.237\\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{CPU-only ablation}
+The paired sample comprises all 20 I instances, all ten B instances, and three X instances. Hybrid search is cheaper on 30 of 33: I 20/20, B 7/10, X 3/3. There are no objective ties; Basilicata's improvement is only 32 cost units and rounds to $-0.000\%$. The two-sided exact sign test across instances is
+\begin{equation}
+ p=2\sum_{j=30}^{33}\binom{33}{j}2^{-33}\simeq1.4\times10^{-6}.
+\end{equation}
+This tests directions of differences in the paired single-seed sample, not per-instance stochastic reliability. Table~\ref{tab:ablation} summarizes counts and Lazio.
+
 \begin{table}[ht]
 \centering\small
-\caption{Equal-time comparison using native decomposed time limits and calibrated sequential budgets. Time deviations and
-seed variability are to be reported with the completed results.}
-\begin{tabular}{lrrrr}
+\caption{Hybrid versus CPU-only search (common seed 0). Lazio costs use instance units; seven unpaired X instances are excluded.}
+\label{tab:ablation}
+\begin{tabular}{lrrr}
 \toprule
-Set & Target seconds & Seq. gap (\%) & Decomp. gap (\%) & Achieved time ratio\\
+Set & Paired instances & Hybrid cheaper & CPU-only cheaper\\
 \midrule
-X & \TBD & \TBD & \TBD & \TBD\\
-B & \TBD & \TBD & \TBD & \TBD\\
-I & \TBD & \TBD & \TBD & \TBD\\
+I & 20 & 20 & 0\\
+B & 10 & 7 & 3\\
+X & 3 & 3 & 0\\
+Total & 33 & 30 & 3\\
+\midrule
+\multicolumn{4}{l}{Lazio CPU-only: 3,152,187,869; hybrid: 3,148,283,727 ($-0.124\%$)}\\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\begin{table}[ht]
-\centering\small
-\caption{Thread scaling for a fixed I-set instance, seed, budget, target, and
-round count, replica count, and backend (instance and budget \TBD). Speedup is relative to decomposed $P=1$.}
-\begin{tabular}{rrrrr}
-\toprule
-Workers $P$ & Decomp. wall (s) & Speedup & End-to-end (s) & Gap (\%)\\
-\midrule
-1 & \TBD & \TBD & \TBD & \TBD\\
-2 & \TBD & \TBD & \TBD & \TBD\\
-4 & \TBD & \TBD & \TBD & \TBD\\
-8 & \TBD & \TBD & \TBD & \TBD\\
-16 & \TBD & \TBD & \TBD & \TBD\\
-\bottomrule
-\end{tabular}
-\end{table}
+In rounded millions, Lazio changes from 3,152.2\,M to 3,148.3\,M. The ablation changes which customers receive CPU CoreOpt versus GPU SISR; its benefit includes changed trajectories and redistributed CPU time. It does not separately quantify warp parallelism, penalties, route-removal ruin, or replicas.
 
-\begin{table}[ht]
-\centering\small
-\caption{Subproblem target sensitivity at fixed instance, $I$, $P$, and
-explicit $R$ (values \TBD). Holding $R$ fixed separates size from automatic
-round selection; an additional automatic configuration is reported separately.}
-\begin{tabular}{lrrrr}
-\toprule
-Target customers & Mean groups & Setup thread-s & Wall (s) & Gap (\%)\\
-\midrule
-1,000 & \TBD & \TBD & \TBD & \TBD\\
-5,000 & \TBD & \TBD & \TBD & \TBD\\
-10,000 & \TBD & \TBD & \TBD & \TBD\\
-20,000 & \TBD & \TBD & \TBD & \TBD\\
-Automatic $s,R$ & \TBD & \TBD & \TBD & \TBD\\
-\bottomrule
-\end{tabular}
-\end{table}
+\section{Discussion and limitations}
+The strongest observed pattern is on I: every short-run FILO2 mean and every paired CPU-only objective is improved. This is consistent with the intended division between large CPU groups and many small GPU searches. The measurements do not demonstrate each kernel feature's causal contribution, worker scaling, or transfer to other hardware.
 
-\section{Threats to validity}
-Useful moves can cross partition boundaries, and elongated routes can have
-misleading centroids. Rotations do not guarantee removal of persistent
-restrictions. Monotone CoreOpt merging protects incumbent cost, not quality
-relative to sequential FILO2. Regional construction, local trajectory
-resets, and replicas also change search behavior. Equal nominal iterations
-do not equalize work; Eq.~\eqref{eq:budget}, replicas, and actual iteration
-costs must be accounted for.
+\paragraph{Multi-seed evaluation---placeholder for future work.}
+\textbf{PLACEHOLDER: multi-seed experiments have not yet been performed for the reported comparison.} A completed evaluation should replace this paragraph with paired results over multiple independent seeds per instance, objective distributions and uncertainty intervals, and timing variation. Current one-seed objectives must not be interpreted as expected performance. The cross-instance sign test does not fill this gap.
 
-GPU and local CPU neighbor tie ordering can alter heuristic trajectories.
-Lazy long lists reduce eager storage but can still become materialized
-throughout a subinstance. Deadline checks cannot interrupt setup, a single
-iteration, merging, or output. Laptop thermal and power behavior, concurrent
-workloads, and hyperthreading affect timings. Time-limited runs are not
-deterministic, and automatic replicas confound thread scaling unless fixed.
-Fresh paired runs and route validation are needed before claiming speedup;
-BKS gaps are not certified optimality gaps.
+FILO2's ten-seed means and timings come from another machine. Hardware, compiler, and seed-count differences prevent attributing timing ratios solely to the algorithm. A same-machine comparison against unmodified FILO2 with matched seeds and whole-run timing remains necessary. The timing header and detailed rows also require reconciliation. Host memory, GPU driver, power settings, thermal conditions, and frozen code/BKS revisions should accompany a final experiment archive.
 
-\section{Conclusion}
-The current implementation combines regional savings, decomposed ROUTEMIN,
-and parallel CoreOpt with exact group-restricted GPU neighbors and lazy CPU
-long lists. It preserves complete routes at partition time, carries winning
-customer adaptation across rounds, assigns annealing windows, and merges
-CoreOpt best solutions monotonically. Iteration budgets and time-limited
-rounds serve different evaluation goals; full paired measurements remain
-pending.
-\bibliographystyle{plainnat}
+No new BKS is obtained. Moving borders do not guarantee access to every useful exchange, and centroids can obscure elongated or interleaved routes. Repartitioning restarts local trajectories. Small groups may lack the collective spare capacity needed to remove a route, motivating the preceding large-group CPU RouteMin. GPU search is idle during RouteMin; neighbor construction, packing, transfers, and host checks also consume budget.
+
+On small instances, specialized methods such as HGS-CVRP remain stronger alternatives. This study includes no direct HGS experiment or numerical ranking against it. GPU replicas exploit spare hardware but cannot substitute for sufficiently effective neighborhoods. Shared-memory capacity and indivisible long routes limit GPU applicability; approximate distance evaluation can alter search despite the final CPU cost check.
+
+The GPU share (35\%) and temperature factor (0.05) were tuned on Lazio only. Robustness across geometry, demands, and CPU/GPU speed ratios is unestablished. Adaptive allocation is not evaluated. Nominal launch durations and deadlines allow overhead and noninterruptible work: the solver targets a practical wall-time budget without a formal real-time bound.
+
+\section{Conclusion and future work}
+Route-based decomposition permits FILO2 CPU search and warp-level GPU SISR to improve disjoint customer sets concurrently. Moving partitions, proportional CPU time slices, exact group-restricted neighbors, feasible GPU incumbents, and CPU cost recomputation give a heterogeneous pipeline with monotone improvement-round merging. In recorded 60\,s single-seed runs it improves on 38 of 40 published FILO2 short means and 18 long means, and on 30 of 33 paired CPU-only objectives. Lazio reaches a 0.092\% BKS gap in 58.9\,s.
+
+Future work should prioritize paired multi-seed and same-machine reference experiments, isolate kernel components through ablations, measure phase-level utilization, and examine adaptive CPU/GPU allocation. Overlapping GPU work with RouteMin and handling long routes beyond the current shared-memory layout are further directions. These studies are needed to establish robustness beyond the observed benchmark and machine.
+
+\bibliographystyle{plain}
 \bibliography{refs}
 \end{document}

@@ -1,166 +1,147 @@
-# FILO2-D: parallel, GPU-assisted decomposition of FILO2 for very large CVRPs
+# FILO2-H: heterogeneous CPU + GPU optimization of very large CVRPs
 
 This repository extends [FILO2](https://github.com/acco93/filo2), a state-of-the-art heuristic for the capacitated vehicle
-routing problem (CVRP) with up to a million customers. FILO2's improvement phase runs on one thread. Each of its
-iterations changes only a small, localized part of the solution, so distant regions of a large instance interact very
-little. FILO2-D exploits this. It splits the solution into compact groups of routes and optimizes all groups at once on
-the CPU threads. A GPU engine computes the neighbor lists that every group needs.
+routing problem (CVRP) with up to a million customers. FILO2 improves its solution on one CPU thread. Each of its
+iterations changes only a small, localized part of the solution, so distant regions of a large instance hardly
+interact. This solver exploits that on all the hardware of a workstation:
 
-The goal is a better solution in less time: on the largest instance (1,000,000 customers) a complete run, including
-reading the file, fits in one minute.
+* the solution is split into compact **groups of routes** that are optimized independently and in parallel;
+* the **CPU threads** run FILO2's own optimizer on large groups;
+* at the same time, the **GPU** runs hundreds of small searches - one per warp, each on its own small group held in
+  shared memory - on the rest of the solution;
+* the GPU also computes the nearest-neighbor lists of every group.
 
-The whole solver is also available as **one self-contained CUDA file**, [`cudacvrp/cudacvrp.cu`](cudacvrp/), generated
-from these sources (see [Single-file solver](#single-file-solver)). The original sequential FILO2 pipeline is still
-available with `--decomp 0`.
+On the largest instance (1,000,000 customers) a complete run takes one minute and gives a cheaper solution than FILO2's
+published runs of about an hour. The whole solver is also available as **one self-contained CUDA file**,
+[`cudacvrp/cudacvrp.cu`](cudacvrp/).
 
 ## How it works
 
 ```
-instance ─► regional Clarke & Wright ─► decomposed RouteMin ─► decomposed CoreOpt (rounds) ─► solution
-                 (CPU threads, GPU k-NN)     (CPU threads, GPU k-NN)    (CPU threads, GPU k-NN every round)
+instance ─► regional Clarke & Wright ─► decomposed RouteMin ─► heterogeneous improvement rounds ─► solution
+             (CPU threads, GPU k-NN)      (CPU threads)          CPU: FILO2 CoreOpt on ~65% of the customers
+                                                                 GPU: warp-level SISR on ~35%   (concurrently)
 ```
 
-1. **Partitioning.** Groups of about `n/32` customers (2,000–20,000, at least 20 routes) are formed by recursive
-   bisection of route centroids. The bisection frame is rotated by a random angle in every round, so the group
-   boundaries move between rounds.
-2. **Regional Clarke & Wright.** The savings algorithm runs independently and in parallel in compact regions of
-   customers. Each region uses its own nearest-neighbor lists, its own sort and its own greedy merges. No global
-   neighbor lists and no global sort are needed.
-3. **Decomposed RouteMin.** FILO2's route-minimization heuristic runs in every group with the group's own bin-packing
-   bound. With `--time-limit`, each group gets a time slice proportional to its size, and RouteMin uses at most 30% of
-   the limit.
-4. **Decomposed CoreOpt.** Each round runs FILO2's CoreOpt (ruin & recreate, then local search over 23 move
-   operators, under simulated annealing) on every group concurrently. The annealing temperature follows one global
-   schedule across rounds. FILO2's per-customer adaptive state (sparsification `gamma`, shaking intensity `omega`) is
-   carried from round to round. A group's result is written back only if it is no worse, so the total cost never
-   increases during CoreOpt. With `--time-limit`, every task of a round gets a *time slice* proportional to its group's
-   size, and its annealing temperature follows its own elapsed time. Every task therefore ends with its round, even
-   though iterations cost much more in dense cities than in the countryside. FILO2's sparsification budget is
-   extrapolated from each task's measured speed, and a hard deadline ends the phase.
-5. **Small instances.** When there are fewer groups than threads, every group is optimized by several independent
-   replicas with different seeds, and the best replica wins at each round.
+1. **Groups.** The routes are partitioned by recursive bisection of their centroids along a randomly rotated frame. The
+   rotation changes in every round, so the group borders move and every part of the solution is eventually optimized
+   together with its neighbors.
+2. **Construction (CPU).** Clarke & Wright savings run independently in compact regions, in parallel.
+3. **Route minimization (CPU).** FILO2's RouteMin runs on large groups (up to 20,000 customers) for at most 30% of the
+   time. Fewer routes is what matters most on these tight-capacity instances, and freeing a route needs the spare
+   capacity of many routes and a long sequential search: a job for fast CPU cores.
+4. **Heterogeneous improvement rounds (CPU + GPU)**, until the time limit. Every round:
+   * a random subset of the groups holding about 35% of the customers (`--gpu-share`) goes to the GPU, the rest to the
+     CPU threads, which run FILO2's CoreOpt (ruin & recreate, local search with 23 operators, simulated annealing);
+   * both work at the same time on disjoint groups and write their results back. A result is accepted only if it is not
+     worse, so the cost never increases;
+   * on small instances (fewer groups than threads) the GPU instead optimizes the whole solution as one more replica,
+     and the better solution wins.
 
-### Where the GPU is used
+### The GPU search (`cuda/GpuSisr.cu`)
 
-`cuda/CudaGroupKnn.cu` keeps the coordinates on the device for the whole run. At every round it answers, for all
-customers at once, *"which are my k nearest neighbors inside my current group (plus the depot)?"*:
+The GPU re-partitions its share into groups of about 256 customers (several hundred groups on large instances) and gives
+each group to **one warp**:
 
-* only the group of every customer is uploaded (4 MB for 1M customers);
-* one uniform grid is built **per group**, on the device. Real instances are strongly clustered, so one grid over the
-  whole plane would overload the cells of dense cities. Cell keys are computed in a kernel, sorted with CUB radix sort,
-  and cell offsets are found by binary search;
-* one thread per customer walks rings of its group's grid. For k ≤ 32 the best-k list lives in registers (fully
-  unrolled insertion); larger k uses local memory;
-* results are exact, including ties (the CPU grid gives the same lists; see `tests/cuda_group_knn_test.cu`).
+* the group lives in **shared memory**: routes as doubly linked lists through one sentinel node per route, loads,
+  positions and prefix loads, 16-bit node ids, an undo journal;
+* every iteration is a **SISR** step (Slack Induction by String Removals, Christiaens & Vanden Berghe 2020): remove a
+  few strings of customers around a random customer, re-insert them greedily with "blinks", then run a **local search**
+  (relocate, swap, 2-opt\*, 2-opt) around the changes, and accept or undo by **simulated annealing**;
+* **parallelism inside the warp**: lane *j* evaluates the insertion positions and the moves involving the customer's
+  *j*-th nearest neighbor, and a warp-wide minimum (shuffles) picks the best. The scalar parts are executed by all 32
+  lanes with identical values, so no lane ever waits for another;
+* **capacity violations are allowed but penalized**, with a penalty adapted per warp (as in HGS), and some ruin steps
+  remove a whole lightly loaded route. This lets the search move spare capacity between routes; only feasible
+  solutions are recorded;
+* the best solution of each group is checked in exact (double precision) arithmetic on the CPU before it is written
+  back.
 
-The engine produces the short neighbor lists of every sub-problem (k = 26) at each RouteMin and CoreOpt round, and the
-k = 101 lists of regional Clarke & Wright. In time-limited runs the per-round query runs in the background while the CPU
-threads start working. Tasks that start before its result arrives build their lists with the CPU grid, so the GPU work
-costs no wall time. In iteration mode the query is synchronous, which keeps results deterministic. Without a GPU, or with
-`--gpu 0`, exact CPU grids (`knn/PointGrid.hpp`) are used instead. The long (k = 1500) lists used by ruin & recreate are
-built lazily on the CPU, only for the customers that an iteration actually touches.
+### The GPU neighbor engine (`cuda/CudaGroupKnn.cu`)
 
-The original global GPU k-NN (`cuda/CudaGridKnn.cu`) is still used by the sequential pipeline (`--decomp 0`).
+At every round, for all customers at once: *"which are my k nearest neighbors inside my current group?"* One uniform
+grid is built per group on the device (cell keys, CUB radix sort, offsets by binary search), and one thread per customer
+searches it with its best-k list in registers. Results are exact, including ties. The CPU optimizer's lists are queried
+in the background while the CPU threads start working; the GPU search uses the rows directly in device memory.
 
 ## Results
 
-Final benchmark of the single-file build `cudacvrp/cudacvrp.cu`: one run per instance (seed 0), `--time-limit 60`. AMD
-Ryzen 7 7735HS (8 cores, 16 threads), NVIDIA GeForce RTX 4070 Laptop GPU, Windows 11. All 40 solutions were valid, and
-every run finished in 58–59 s. Full per-instance tables: [`cudacvrp/RESULTS.md`](cudacvrp/RESULTS.md).
+Single-file build, `--time-limit 60`, one run per instance (seed 0). AMD Ryzen 7 7735HS (8 cores, 16 threads), NVIDIA
+GeForce RTX 4070 Laptop GPU. All 40 solutions valid; every run 57.9–58.9 s (wall clock). Full tables, including the CPU-only
+ablation: [`cudacvrp/RESULTS.md`](cudacvrp/RESULTS.md).
 
-| Instance set | Size (customers) | Lower cost than FILO2 short runs (100k iterations) | Lower cost than FILO2 long runs (1M iterations) |
+| Set | Size (customers) | Better than FILO2 short runs (mean of 10) | Better than FILO2 long runs (mean of 10) |
 |---|---:|---:|---:|
-| I (Italy), 20 instances | 20,000 – 1,000,000 | **19 / 20** (FILO2: 146–600 s each) | 3 / 20 (FILO2: 1,900–8,000 s each) |
-| B (Belgium), 10 instances | 3,000 – 30,000 | **8 / 10** (98–153 s) | 0 / 10 (990–2,040 s) |
-| X, 10 largest | 819 – 1,000 | **10 / 10** (66–104 s) | 1 / 10 (690–1,064 s) |
+| I (Italy), 20 instances | 20,000 – 1,000,000 | **20 / 20** (FILO2: 146–600 s) | **10 / 20** (1,900–8,000 s) |
+| B (Belgium), 10 instances | 3,000 – 30,000 | **9 / 10** (98–153 s) | 2 / 10 (990–2,040 s) |
+| X, 10 largest | 819 – 1,000 | **9 / 10** (66–104 s) | **6 / 10** (690–1,064 s) |
 
-FILO2's numbers are the means over 10 seeds published by its authors, measured on their machine.
+* **Lazio** (1,000,000 customers): 3,148.3 M in 59 s, against 3,157.8 M for FILO2's short runs (532 s) and 3,149.8 M for
+  its long runs (3,938 s); 0.09% above the best known solution.
+* **What the GPU adds** (same binary, `--gpu-share 0`): cheaper on 30 of 33 instances (all 20 of the I set; sign test
+  p = 1.4·10⁻⁶). On Lazio: 3,152.2 M (CPU only) → 3,148.3 M.
+* No solution beats a best known solution (I set: 0.08–0.69% above). FILO2's numbers are the means published by its
+  authors (different machine); ours are single-seed runs.
 
-* Lazio (1,000,000 customers): 3,152.3 M in 58.3 s, against 3,157.8 M for FILO2's short runs (532 s) and 3,149.8 M for its
-  long runs (3,938 s). The gap to the best-known solution is 0.22%.
-* Better than FILO2's *long* runs in one minute: Puglia (−0.015%), Sicilia (−0.15%), Sardegna (−0.09%) and X-n957-k87
-  (−0.02%).
-* Losses against the short runs: Friuli-Venezia-Giulia (+0.05%), Leuven1 (+0.03%), Leuven2 (+0.17%).
-* These are single-seed runs; several seeds would be needed to make statistical claims.
+## Repository layout
 
-## Single-file solver
-
-[`cudacvrp/cudacvrp.cu`](cudacvrp/) contains the whole solver (about 16,000 lines, 66 sections with a table of
-contents). It is generated by `python tools/amalgamate.py`, and for the same options its output is byte-identical to the
-multi-file build. [`cudacvrp/sisr_cvrp.cu`](cudacvrp/) is a separate, compact (about 1,400 lines) solver written from
-scratch. It uses the same decomposition and GPU k-NN with a SISR improvement engine, and on the largest instances it is
-about 0.5% worse. See [`cudacvrp/README.md`](cudacvrp/README.md).
-
-```powershell
-cmake --build build-cuda --config Release --target cudacvrp
-.\build-cuda\Release\cudacvrp.exe instances/I/Lazio.vrp --time-limit 60
-```
+| Path | Content |
+|---|---|
+| `main.cpp`, `Parameters.hpp` | pipeline and command-line options |
+| `opt/Decomposition.hpp` | groups, parallel rounds, CPU/GPU split |
+| `cuda/GpuSisr.{hpp,cu}` | GPU search (warp-level SISR + local search) |
+| `cuda/CudaGroupKnn.{hpp,cu}`, `knn/` | GPU and CPU nearest-neighbor engines |
+| `opt/`, `localsearch/`, `movegen/`, `solution/`, `instance/`, `base/` | FILO2 (CoreOpt, RouteMin, operators, data structures) |
+| `cudacvrp/` | generated single-file solver, results |
+| `tools/` | benchmark runner, solution validator, comparisons, amalgamation |
+| `tests/` | unit and end-to-end tests |
+| `paper/` | paper draft |
 
 ## Build
 
 Requirements: CMake ≥ 3.22, a C++17 compiler, optional OpenMP. For the GPU build: an NVIDIA GPU and the CUDA toolkit
 (CUB ships with it).
 
-### Recommended on Windows: GCC solver + CUDA engine DLL
-
-On Windows nvcc only works with MSVC, but GCC builds noticeably faster local-search code for this solver (about 1/3 more
-CoreOpt iterations per second on Lazio). The CUDA engine therefore also ships as a shared library with a plain C interface
-(`filo2_cuda.dll`, see `cuda/CudaGroupKnnApi.h`). A GCC-built solver loads it at run time and falls back to CPU grids
-when it is missing or no GPU is available. `build.ps1` builds both parts (requires Visual Studio, the CUDA toolkit and
-MSYS2 UCRT64 GCC):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1 -CudaArch 89
-.\build-gcc\filo2.exe instances/I/Lazio.vrp --time-limit 60
-```
-
-The library is looked up next to the executable, or at the path in the `FILO2_CUDA_LIBRARY` environment variable. On
-Linux the regular CUDA build (GCC host compiler) links the engine directly.
-
-### Single-compiler builds
-
 ```powershell
 # GPU build (set CMAKE_CUDA_ARCHITECTURES for your GPU; 89 = RTX 40xx)
 cmake -S . -B build-cuda -DFILO2_USE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DBUILD_TESTING=ON
 cmake --build build-cuda --config Release --parallel 8
 
-# CPU-only build (any C++17 compiler; on Linux/MinGW GCC is used with -O3 -march=native)
+# CPU-only build (any C++17 compiler)
 cmake -S . -B build-cpu -DFILO2_USE_CUDA=OFF -DBUILD_TESTING=ON
 cmake --build build-cpu --config Release --parallel 8
 ```
 
-On Windows the executable is `build-cuda/Release/filo2.exe`; with single-configuration generators (Ninja, Makefiles)
-it is `build-*/filo2`.
+On Windows the executables are in `build-cuda/Release/` (`filo2.exe`, `cudacvrp.exe`). `build.ps1` additionally builds a
+GCC solver that loads the GPU neighbor engine from a DLL (faster CPU code, but without the GPU search).
 
 ## Run
 
 ```powershell
-# Whole run within 60 seconds of wall time, all hardware threads, GPU if available
-.\build-cuda\Release\filo2.exe instances/I/Lazio.vrp --time-limit 60 --outpath results-run/
+# Whole run within 60 seconds of wall time: all CPU threads + GPU
+.\build-cuda\Release\cudacvrp.exe instances/I/Lazio.vrp --time-limit 60 --outpath results-run/
 
-# Deterministic run with a fixed work budget (same result for any --threads when --replicas is fixed)
-.\build-cuda\Release\filo2.exe instances/I/Lazio.vrp --coreopt-iterations 100000 --replicas 1
-
-# Original sequential FILO2 pipeline
-.\build-cuda\Release\filo2.exe instances/I/Lazio.vrp --decomp 0 --coreopt-iterations 100000
+# CPU only (ablation), and the deterministic iteration mode of the decomposed pipeline
+.\build-cuda\Release\cudacvrp.exe instances/I/Lazio.vrp --time-limit 60 --gpu-share 0
+.\build-cuda\Release\cudacvrp.exe instances/I/Lazio.vrp --coreopt-iterations 100000 --replicas 1
 ```
 
-The run writes `<instance>_seed-<seed>.out` (objective and seconds) and `<instance>_seed-<seed>.vrp.sol` (routes) into
-`--outpath`. `filo2 --help` lists all options. The most important ones:
+The run writes `<instance>_seed-<seed>.out` (objective and seconds) and `<instance>_seed-<seed>.vrp.sol` (routes).
+`--help` lists all options. The most important ones:
 
 | Option | Meaning |
 |---|---|
-| `--time-limit S` | wall-clock limit for the whole run (decomposed mode) |
-| `--coreopt-iterations N` | work budget when no time limit is given (global-equivalent FILO2 iterations, default 100,000) |
-| `--threads T` | worker threads (default: all hardware threads) |
-| `--gpu 0\|1` | GPU neighbor engine (CUDA builds, or the `filo2_cuda` library) |
-| `--replicas N` | CoreOpt replicas per sub-problem (0 = automatic: threads / sub-problems) |
-| `--decomp 0\|1` | decomposed pipeline (default) or original sequential FILO2 |
-| `--decomp-size N`, `--decomp-rounds N`, `--decomp-routemin N` | decomposition tuning (0 = automatic) |
+| `--time-limit S` | wall-clock limit for the whole run |
+| `--threads T` | CPU threads (default: all hardware threads) |
+| `--gpu 0\|1` | GPU neighbor engine and GPU search (CUDA builds) |
+| `--gpu-share F` | share of the customers optimized by the GPU in every round (default 0.35; 0 = CPU only) |
+| `--gpu-temperature F` | initial temperature of the GPU search / mean arc cost (default 0.05) |
+| `--routemin-share F` | share of the time limit for RouteMin (default 0.30) |
 | `--seed N`, `--outpath DIR` | random seed, output directory |
+| `--decomp 0\|1` | original sequential FILO2 (0) or the decomposed pipeline (1, default) |
 
-Instance files use the CVRPLIB format (`DIMENSION`, `CAPACITY`, `NODE_COORD_SECTION`, `DEMAND_SECTION`; header lines may
-come in any order).
+Instance files use the CVRPLIB format (`DIMENSION`, `CAPACITY`, `NODE_COORD_SECTION`, `DEMAND_SECTION`; header lines in
+any order).
 
 ## Tools and tests
 
@@ -172,31 +153,28 @@ python tools/run_bench.py --exe build-cuda/Release/cudacvrp.exe --instances inst
        --label ours-60s --out bench/ -- --time-limit 60
 python tools/compare.py bench/results.csv --short results/csvs/filo2-i.csv --long results/csvs/filo2-i-long.csv `
        --bks-dir results/i-bks
+python tools/ablation.py --root bench/proper     # hybrid vs CPU only, see bench/proper.sh
 ```
 
-* `point_grid_test`: the CPU grid against brute force (uniform, clustered, duplicate, collinear and lattice points;
-  exact order, including ties).
-* `cuda_group_knn_test`: the GPU group engine against the CPU grid (same exact lists), plus a timing figure.
-* `cuda_grid_knn_test`, `cpu_grid_knn_test`, `kdtree_vs_gridknn_test`, `cuda_memory_plan_test`: the original global
-  k-NN code.
-* `solver_test`: end-to-end runs on generated instances. It checks determinism across thread counts, GPU on and off,
-  the sequential pipeline, that `--time-limit` is respected, and degenerate 1- and 3-customer instances. Every solution
-  is validated (coverage, capacity, recomputed cost).
+* `point_grid_test`, `cuda_group_knn_test`: CPU and GPU neighbor engines against brute force (exact order, ties).
+* `solver_test`: end-to-end runs on generated instances - determinism across thread counts, GPU on and off, the
+  sequential pipeline, time limits, degenerate 1- and 3-customer instances; every solution is validated.
+* The other tests cover the original global k-NN code.
 
 ## Limitations
 
-* With `--time-limit`, results depend on machine speed and thread scheduling. Iteration mode (`--coreopt-iterations`)
-  is deterministic for a fixed `--replicas`.
-* Group boundaries restrict moves within a round. Rotating the partition every round lets routes on both sides of a
-  boundary be optimized together in a later round, but a single round cannot move customers across groups.
-* On small instances (a few hundred to a few thousand customers) the decomposition reduces to one sub-problem and the
-  gain comes from parallel replicas only. Specialized solvers such as HGS-CVRP remain very strong there.
-* The comparison above uses FILO2's own published numbers (on its own I instances, from a different machine) and one
-  seed per instance.
+* Time-limited runs depend on machine speed and scheduling; the iteration mode (`--coreopt-iterations`) is
+  deterministic for a fixed `--replicas`, but the GPU search is only used in time-limited runs.
+* The GPU search needs a group to fit in the shared memory of one warp (about 3,000 customers); if routes are longer
+  than that, the GPU's share of a round is left unchanged.
+* On small instances (≤ 1,000 customers) specialized solvers such as HGS-CVRP remain very strong.
+* The comparison uses FILO2's published means (its own machine) and single-seed runs of ours.
 
 ## Attribution and license
 
 Based on Luca Accorsi and Daniele Vigo, "Routing one million customers in a handful of minutes", *Computers & Operations
 Research* 164 (2024) 106562 ([DOI](https://doi.org/10.1016/j.cor.2024.106562),
-[original repository](https://github.com/acco93/filo2)). Instance sets: I by Accorsi & Vigo (2024), X by Uchoa et al.
-(2017), B by Arnold, Gendreau & Sörensen (2019). Distributed under the [GNU General Public License v3.0](LICENSE).
+[original repository](https://github.com/acco93/filo2)). GPU search based on SISR: Jan Christiaens and Greet Vanden
+Berghe, "Slack induction by string removals for vehicle routing problems", *Transportation Science* 54(2) (2020).
+Instance sets: I by Accorsi & Vigo (2024), X by Uchoa et al. (2017), B by Arnold, Gendreau & Sörensen (2019).
+Distributed under the [GNU General Public License v3.0](LICENSE).

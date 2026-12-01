@@ -6,16 +6,23 @@
 //
 // What it does
 // ------------
-//   An extension of FILO2 (Accorsi & Vigo, "Routing one million customers in a handful of minutes", Computers &
-//   Operations Research 164, 2024), which is distributed under the GNU GPL v3; so is this file.
+//   A heterogeneous CPU + GPU extension of FILO2 (Accorsi & Vigo, "Routing one million customers in a handful of
+//   minutes", Computers & Operations Research 164, 2024), which is distributed under the GNU GPL v3; so is this file.
+//   Every phase works on a route-based spatial decomposition: the routes are partitioned into compact groups (rotated
+//   recursive bisection of route centroids, new borders every round) that are optimized independently and written back.
 //
-//   1. Regional Clarke & Wright: customers are split into compact regions; the savings algorithm runs in every region
-//      in parallel (CPU threads) with in-region nearest neighbors computed on the GPU.
-//   2. Decomposed RouteMin: FILO2's route-minimization heuristic runs on compact groups of routes in parallel.
-//   3. Decomposed CoreOpt, in rounds until the time limit: the routes are partitioned into compact groups (rotated
-//      recursive bisection of route centroids, new borders every round); every group is optimized concurrently with
-//      FILO2's core optimization (ruin & recreate + local search with 23 granular operators + simulated annealing),
-//      with time slices proportional to the group size; the best routes of every group are written back.
+//   1. Regional Clarke & Wright (CPU threads): savings algorithm in every region, in-region neighbors from the GPU.
+//   2. Decomposed RouteMin (CPU threads): FILO2's route minimization on large groups - the sequential, large-neighborhood
+//      part of the search, where fast CPU cores are the right tool.
+//   3. Heterogeneous improvement rounds until the time limit. In every round the groups are split between
+//        - the CPU threads, which run FILO2's core optimization (ruin & recreate, local search with 23 granular
+//          operators, simulated annealing) on about 65% of the customers, and
+//        - the GPU (section "cuda/GpuSisr.cu"), which re-partitions its share (about 35%) into hundreds of small groups
+//          and optimizes each one on its own warp, in shared memory: SISR ruin & recreate (Christiaens & Vanden Berghe,
+//          Transportation Science 2020) plus a granular local search, simulated annealing, capacity violations penalized
+//          adaptively. The 32 lanes of a warp evaluate the insertion positions / moves of 32 neighbors in parallel.
+//      Both run at the same time on disjoint groups; small instances (few groups) use the GPU as one more replica of the
+//      whole solution instead. Results are accepted only if not worse, so the cost never increases.
 //   4. GPU neighbor engine (section "cuda/CudaGroupKnn.cu"): for all customers at once, the k nearest neighbors inside
 //      their current group - per-group grids built on the device, CUB radix sort, register-resident top-k. In
 //      time-limited runs the query overlaps with the CPU work.
@@ -9977,6 +9984,11 @@ namespace cobra {
 //   4. writes the best sub-solutions back. CoreOpt sub-solutions are never worse than the routes they started from, so
 //      the global objective is monotonically non-increasing during CoreOpt.
 //
+// Heterogeneous CoreOpt rounds (optional `RouteImprover`, the GPU SISR of cuda/GpuSisr.hpp in CUDA builds): with one
+// replica per group, a random subset of the groups holding about `improver_share` of the customers is handed to the
+// improver, which optimizes it concurrently with the CPU threads (which skip those groups); with replicas (small
+// instances), the improver optimizes the whole solution as one more replica and the better result is kept.
+//
 // Every sub-problem uses its own RNG seeded by (seed, phase/round, group index), so the result does not depend on the
 // number of threads or on thread scheduling.
 
@@ -14830,6 +14842,9 @@ namespace filo2_cuda {
         // Returns nullptr on failure.
         const int* query(const std::vector<int>& group, int k, int always, std::string* message);
 
+        // As query(), but the rows stay in device memory (valid until the next query): for consumers on the GPU.
+        const int* query_device(const std::vector<int>& group, int k, int always, std::string* message);
+
     private:
         struct Impl;
         std::unique_ptr<Impl> impl;
@@ -16179,7 +16194,7 @@ namespace filo2_cuda {
         return true;
     }
 
-    const int* GroupKnnEngine::query(const std::vector<int>& group, int k, int always, std::string* message) {
+    const int* GroupKnnEngine::query_device(const std::vector<int>& group, int k, int always, std::string* message) {
         if (!impl || static_cast<int>(group.size()) != impl->n || k <= 0 || k > max_k) {
             if (message) *message = "invalid query";
             return nullptr;
@@ -16324,22 +16339,37 @@ namespace filo2_cuda {
             if ((e = cudaGetLastError()) != cudaSuccess) return fail("query_kernel");
         }
         lap("query kernel");
+        return m.d_out;
+    }
+
+    const int* GroupKnnEngine::query(const std::vector<int>& group, int k, int always, std::string* message) {
+        const int* rows = query_device(group, k, always, message);
+        if (rows == nullptr) return nullptr;
+        Impl& m = *impl;
+        cudaError_t e = cudaSuccess;
+        static const bool trace = std::getenv("FILO2_GPU_TRACE") != nullptr;
+        const auto t0 = std::chrono::steady_clock::now();
 
         // 6. Download into pinned memory.
-        const std::size_t out_count = static_cast<std::size_t>(n) * k;
+        const std::size_t out_count = static_cast<std::size_t>(m.n) * k;
         if (out_count > m.c_hout) {
             cudaFreeHost(m.h_out);
             m.h_out = nullptr;
             m.c_hout = 0;
             if ((e = cudaMallocHost(reinterpret_cast<void**>(&m.h_out), out_count * sizeof(int))) != cudaSuccess) {
-                return fail("cudaMallocHost(out)");
+                if (message) *message = error_text("cudaMallocHost(out)", e);
+                return nullptr;
             }
             m.c_hout = out_count;
         }
         if ((e = cudaMemcpy(m.h_out, m.d_out, out_count * sizeof(int), cudaMemcpyDeviceToHost)) != cudaSuccess) {
-            return fail("download(out)");
+            if (message) *message = error_text("download(out)", e);
+            return nullptr;
         }
-        lap("download");
+        if (trace) {
+            const auto t1 = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "[gpu] download: %.2f ms\n", std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
         return m.h_out;
     }
 
@@ -16358,8 +16388,6 @@ namespace filo2_cuda {
 
 
 #include <cuda_runtime.h>
-#include <cub/cub.cuh>
-#include <math_constants.h>
 
 #include <algorithm>
 #include <atomic>
@@ -16380,6 +16408,10 @@ namespace filo2_cuda {
 namespace gpu_sisr {
 
 using i64 = long long;
+
+// =====================================================================================================================
+// Host utilities: random numbers, costs, partition into groups, thread pool
+// =====================================================================================================================
 
 using Clock = std::chrono::steady_clock;
 
@@ -16441,289 +16473,9 @@ static i64 total_cost(const Instance& inst, const Routes& routes) {
 }
 
 
-namespace gpu {
+constexpr int kNeighbors = 32;  // neighbors per customer: one per warp lane
 
-    constexpr int kMaxK = 32;
-    constexpr int kThreads = 128;
-
-    struct Grid {
-        double min_x, min_y, cell;
-        int nx, ny, base, k;
-    };
-
-    __host__ __device__ inline unsigned long long ordered(double d) {
-        unsigned long long u;
-        memcpy(&u, &d, sizeof u);
-        return (u & 0x8000000000000000ULL) ? ~u : (u | 0x8000000000000000ULL);
-    }
-    __host__ __device__ inline double unordered(unsigned long long u) {
-        u = (u & 0x8000000000000000ULL) ? (u & ~0x8000000000000000ULL) : ~u;
-        double d;
-        memcpy(&d, &u, sizeof d);
-        return d;
-    }
-    __host__ __device__ inline int clamp_cell(double raw, int n) {
-        return !(raw > 0.0) ? 0 : (raw >= static_cast<double>(n) ? n - 1 : static_cast<int>(raw));
-    }
-    __device__ inline bool better(double d, int id, double d2, int id2, int q) {
-        if (d != d2) return d < d2;
-        if (id == q) return id2 != q;
-        if (id2 == q) return false;
-        return id < id2;
-    }
-
-    __global__ void bbox_kernel(const double* x, const double* y, const int* group, int n, unsigned long long* box, int* pop) {
-        const int v = blockIdx.x * blockDim.x + threadIdx.x;
-        if (v >= n || group[v] < 0) return;
-        const int g = group[v];
-        atomicMin(&box[4 * g + 0], ordered(x[v]));
-        atomicMin(&box[4 * g + 1], ordered(y[v]));
-        atomicMax(&box[4 * g + 2], ordered(x[v]));
-        atomicMax(&box[4 * g + 3], ordered(y[v]));
-        atomicAdd(&pop[g], 1);
-    }
-
-    __device__ inline int cell_index(double x, double y, const Grid& g) {
-        const double inv = 1.0 / g.cell;
-        return clamp_cell(floor((y - g.min_y) * inv), g.ny) * g.nx + clamp_cell(floor((x - g.min_x) * inv), g.nx);
-    }
-
-    __global__ void key_kernel(const double* x, const double* y, const int* group, int n, const Grid* grids, int* keys, int* ids) {
-        const int v = blockIdx.x * blockDim.x + threadIdx.x;
-        if (v >= n) return;
-        ids[v] = v;
-        keys[v] = group[v] < 0 ? INT_MAX : grids[group[v]].base + cell_index(x[v], y[v], grids[group[v]]);
-    }
-
-    __global__ void offsets_kernel(const int* sorted_keys, int stored, int cells, int* offsets) {
-        const int c = blockIdx.x * blockDim.x + threadIdx.x;
-        if (c > cells) return;
-        int lo = 0, hi = stored;
-        while (lo < hi) {
-            const int mid = (lo + hi) >> 1;
-            if (sorted_keys[mid] < c) lo = mid + 1;
-            else hi = mid;
-        }
-        offsets[c] = lo;
-    }
-
-    __global__ void gather_kernel(const double* x, const double* y, const int* group, const int* sorted_ids, int stored,
-                                  double* sx, double* sy, int* sgroup) {
-        const int p = blockIdx.x * blockDim.x + threadIdx.x;
-        if (p >= stored) return;
-        const int v = sorted_ids[p];
-        sx[p] = x[v];
-        sy[p] = y[v];
-        sgroup[p] = group[v];
-    }
-
-    // Lower bound on the squared distance from (qx, qy) to any cell outside the rings [0, r] around (ix, iy).
-    __device__ inline double outside_bound(double qx, double qy, int ix, int iy, int r, const Grid& g) {
-        const int lx = max(0, ix - r), hx = min(g.nx - 1, ix + r), ly = max(0, iy - r), hy = min(g.ny - 1, iy + r);
-        double b = CUDART_INF;
-        if (lx > 0) b = fmin(b, fmax(0.0, qx - (g.min_x + lx * g.cell)));
-        if (hx < g.nx - 1) b = fmin(b, fmax(0.0, g.min_x + (hx + 1) * g.cell - qx));
-        if (ly > 0) b = fmin(b, fmax(0.0, qy - (g.min_y + ly * g.cell)));
-        if (hy < g.ny - 1) b = fmin(b, fmax(0.0, g.min_y + (hy + 1) * g.cell - qy));
-        return b * b * (1.0 - 1e-12);
-    }
-
-    __global__ void knn_kernel(const double* sx, const double* sy, const int* sid, const int* sgroup, const int* offsets,
-                               const Grid* grids, int K, int stored, int* out) {
-        const int pos = blockIdx.x * blockDim.x + threadIdx.x;
-        if (pos >= stored) return;
-        const Grid g = grids[sgroup[pos]];
-        const int q = sid[pos];
-        const double qx = sx[pos], qy = sy[pos];
-        const int ix = clamp_cell(floor((qx - g.min_x) / g.cell), g.nx), iy = clamp_cell(floor((qy - g.min_y) / g.cell), g.ny);
-        // Best-K list kept sorted in registers: compile-time indices only (fully unrolled loops).
-        double bd[kMaxK];
-        int bi[kMaxK];
-        int count = 0;
-        double worst_d = CUDART_INF;
-        int worst_i = INT_MAX;
-        auto offer = [&](double d, int id) {
-            if (count == g.k && !better(d, id, worst_d, worst_i, q)) return;
-            if (count < g.k) ++count;
-            bool placed = false;
-#pragma unroll
-            for (int t = kMaxK - 1; t >= 0; --t) {
-                if (t < count && !placed) {
-                    if (t > 0 && better(d, id, bd[t - 1], bi[t - 1], q)) {
-                        bd[t] = bd[t - 1];
-                        bi[t] = bi[t - 1];
-                    } else {
-                        bd[t] = d;
-                        bi[t] = id;
-                        placed = true;
-                    }
-                }
-            }
-            if (count == g.k) {
-#pragma unroll
-                for (int t = 0; t < kMaxK; ++t)
-                    if (t == g.k - 1) {
-                        worst_d = bd[t];
-                        worst_i = bi[t];
-                    }
-            }
-        };
-        auto scan = [&](int cx, int cy) {
-            const int c = g.base + cy * g.nx + cx;
-            for (int p = offsets[c]; p < offsets[c + 1]; ++p) {
-                const double dx = qx - sx[p], dy = qy - sy[p];
-                offer(dx * dx + dy * dy, sid[p]);
-            }
-        };
-        const int last = max(max(ix, g.nx - 1 - ix), max(iy, g.ny - 1 - iy));
-        for (int r = 0; r <= last; ++r) {
-            if (r == 0) {
-                scan(ix, iy);
-            } else {
-                const int xl = max(0, ix - r), xr = min(g.nx - 1, ix + r);
-                if (iy - r >= 0)
-                    for (int cx = xl; cx <= xr; ++cx) scan(cx, iy - r);
-                if (iy + r < g.ny)
-                    for (int cx = xl; cx <= xr; ++cx) scan(cx, iy + r);
-                const int yl = max(0, iy - r + 1), yr = min(g.ny - 1, iy + r - 1);
-                if (ix - r >= 0)
-                    for (int cy = yl; cy <= yr; ++cy) scan(ix - r, cy);
-                if (ix + r < g.nx)
-                    for (int cy = yl; cy <= yr; ++cy) scan(ix + r, cy);
-            }
-            // Strict: unvisited points at exactly the K-th distance could still win the id tie-break.
-            if (count == g.k && worst_d < outside_bound(qx, qy, ix, iy, r, g)) break;
-        }
-        int* row = out + static_cast<long long>(q) * K;
-#pragma unroll
-        for (int t = 0; t < kMaxK; ++t)
-            if (t < K) row[t] = t < count ? bi[t] : -1;
-    }
-
-    class Engine {
-    public:
-        ~Engine() { release(); }
-
-        bool init(const Instance& inst, std::string& message) {
-            int devices = 0;
-            if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
-                message = "no CUDA device";
-                return false;
-            }
-            n = inst.n;
-            bool ok = alloc(&d_x, n) && alloc(&d_y, n) && alloc(&d_sx, n) && alloc(&d_sy, n) && alloc(&d_group, n) &&
-                      alloc(&d_sgroup, n) && alloc(&d_keys, n) && alloc(&d_skeys, n) && alloc(&d_ids, n) && alloc(&d_sids, n);
-            ok = ok && cudaMemcpy(d_x, inst.x.data(), n * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess &&
-                 cudaMemcpy(d_y, inst.y.data(), n * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess;
-            if (!ok) {
-                message = "GPU allocation failed";
-                release();
-                return false;
-            }
-            ready = true;
-            return true;
-        }
-
-        // Returns n * K vertex ids in DEVICE memory (valid until the next query), or nullptr on failure.
-        const int* query(const std::vector<int>& group, int K) {
-            if (!ready || K < 1 || K > kMaxK) return nullptr;
-            int G = 1;
-            for (int g : group) G = std::max(G, g + 1);
-            std::vector<unsigned long long> box(4 * G);
-            for (int g = 0; g < G; ++g) {
-                box[4 * g] = box[4 * g + 1] = ~0ULL;
-                box[4 * g + 2] = box[4 * g + 3] = 0ULL;
-            }
-            if (!grow(&d_box, &c_box, 4 * G) || !grow(&d_pop, &c_pop, G) || !grow(&d_grids, &c_grids, G)) return nullptr;
-            cudaMemcpy(d_group, group.data(), n * sizeof(int), cudaMemcpyHostToDevice);
-            cudaMemcpy(d_box, box.data(), 4 * G * sizeof(unsigned long long), cudaMemcpyHostToDevice);
-            cudaMemset(d_pop, 0, G * sizeof(int));
-            bbox_kernel<<<blocks(n), kThreads>>>(d_x, d_y, d_group, n, d_box, d_pop);
-            std::vector<int> pop(G);
-            cudaMemcpy(box.data(), d_box, 4 * G * sizeof(unsigned long long), cudaMemcpyDeviceToHost);
-            cudaMemcpy(pop.data(), d_pop, G * sizeof(int), cudaMemcpyDeviceToHost);
-
-            std::vector<Grid> grids(G);
-            i64 cells = 0;
-            int stored = 0;
-            for (int g = 0; g < G; ++g) {
-                Grid& gr = grids[g];
-                stored += pop[g];
-                if (pop[g] == 0) {
-                    gr = Grid{0, 0, 1, 1, 1, static_cast<int>(cells), 0};
-                    cells += 1;
-                    continue;
-                }
-                gr.min_x = unordered(box[4 * g]);
-                gr.min_y = unordered(box[4 * g + 1]);
-                const double w = std::max(unordered(box[4 * g + 2]) - gr.min_x, 1e-9);
-                const double h = std::max(unordered(box[4 * g + 3]) - gr.min_y, 1e-9);
-                gr.cell = std::max(std::sqrt(w * h * 0.25 / pop[g]), std::max(w, h) / std::min(65536.0, static_cast<double>(pop[g])));
-                gr.nx = std::max(1, static_cast<int>(std::ceil(w / gr.cell)));
-                gr.ny = std::max(1, static_cast<int>(std::ceil(h / gr.cell)));
-                gr.base = static_cast<int>(cells);
-                gr.k = std::min(K, pop[g]);
-                cells += static_cast<i64>(gr.nx) * gr.ny;
-            }
-            if (cells > (1LL << 30)) return nullptr;
-            cudaMemcpy(d_grids, grids.data(), G * sizeof(Grid), cudaMemcpyHostToDevice);
-            key_kernel<<<blocks(n), kThreads>>>(d_x, d_y, d_group, n, d_grids, d_keys, d_ids);
-            std::size_t temp = 0;
-            cub::DeviceRadixSort::SortPairs(nullptr, temp, d_keys, d_skeys, d_ids, d_sids, n);
-            if (!grow(reinterpret_cast<char**>(&d_temp), &c_temp, temp) || !grow(&d_offsets, &c_offsets, cells + 1) ||
-                !grow(&d_out, &c_out, static_cast<std::size_t>(n) * K)) {
-                return nullptr;
-            }
-            cub::DeviceRadixSort::SortPairs(d_temp, temp, d_keys, d_skeys, d_ids, d_sids, n);
-            offsets_kernel<<<blocks(cells + 1), kThreads>>>(d_skeys, stored, static_cast<int>(cells), d_offsets);
-            gather_kernel<<<blocks(stored), kThreads>>>(d_x, d_y, d_group, d_sids, stored, d_sx, d_sy, d_sgroup);
-            cudaMemsetAsync(d_out, 0xFF, static_cast<std::size_t>(n) * K * sizeof(int));
-            if (stored > 0) knn_kernel<<<blocks(stored), kThreads>>>(d_sx, d_sy, d_sids, d_sgroup, d_offsets, d_grids, K, stored, d_out);
-            if (cudaGetLastError() != cudaSuccess) return nullptr;
-            return d_out;
-        }
-
-    private:
-        static int blocks(i64 n) { return static_cast<int>((n + kThreads - 1) / kThreads); }
-        template <typename T>
-        static bool alloc(T** p, std::size_t count) {
-            return cudaMalloc(reinterpret_cast<void**>(p), std::max<std::size_t>(1, count) * sizeof(T)) == cudaSuccess;
-        }
-        template <typename T>
-        static bool grow(T** p, std::size_t* capacity, std::size_t count) {
-            if (count <= *capacity && *p) return true;
-            cudaFree(*p);
-            *p = nullptr;
-            *capacity = 0;
-            if (!alloc(p, count)) return false;
-            *capacity = std::max<std::size_t>(1, count);
-            return true;
-        }
-        void release() {
-            for (void* p : {(void*)d_x, (void*)d_y, (void*)d_sx, (void*)d_sy, (void*)d_group, (void*)d_sgroup, (void*)d_keys,
-                            (void*)d_skeys, (void*)d_ids, (void*)d_sids, (void*)d_offsets, (void*)d_out, (void*)d_grids,
-                            (void*)d_box, (void*)d_pop, (void*)d_temp})
-                cudaFree(p);
-            d_x = d_y = d_sx = d_sy = nullptr;
-            d_group = d_sgroup = d_keys = d_skeys = d_ids = d_sids = d_offsets = d_out = d_pop = nullptr;
-            d_grids = nullptr;
-            d_box = nullptr;
-            d_temp = nullptr;
-            ready = false;
-        }
-
-        bool ready = false;
-        int n = 0;
-        double *d_x = nullptr, *d_y = nullptr, *d_sx = nullptr, *d_sy = nullptr;
-        int *d_group = nullptr, *d_sgroup = nullptr, *d_keys = nullptr, *d_skeys = nullptr, *d_ids = nullptr, *d_sids = nullptr;
-        int *d_offsets = nullptr, *d_out = nullptr, *d_pop = nullptr;
-        Grid* d_grids = nullptr;
-        unsigned long long* d_box = nullptr;
-        char* d_temp = nullptr;
-        std::size_t c_offsets = 0, c_out = 0, c_grids = 0, c_box = 0, c_pop = 0, c_temp = 0;
-    };
-
-}  // namespace gpu
+// Groups: recursive bisection of the route centroids in a randomly rotated frame (new borders at every call).
 
 static std::vector<std::vector<int>> partition_routes(const Instance& inst, const Routes& routes, int target, Rng& rng) {
     const int R = static_cast<int>(routes.size());
@@ -16798,9 +16550,13 @@ static void parallel_for(int tasks, int threads, const std::vector<int>& order, 
 }
 
 
+// =====================================================================================================================
+// Device: the search of one warp (SISR ruin & recreate, local search, undo journal)
+// =====================================================================================================================
+
 namespace sisr {
 
-    constexpr int K = gpu::kMaxK;  // neighbors per customer: lane j of the warp handles the j-th nearest neighbor
+    constexpr int K = kNeighbors;  // neighbors per customer: lane j of the warp handles the j-th nearest neighbor
     constexpr int kMaxRemoved = 64;
     constexpr int kJournal = 512;   // changes of one iteration (ruin, recreate, local search)
     constexpr int kDirty = 128;     // routes changed in one iteration (more: all routes are refreshed)
@@ -16832,7 +16588,6 @@ namespace sisr {
         long long best, iterations;
         float beta;           // penalty per unit of excess load (adapted)
         int window, infeasible;
-        long long prof[5];
     };
 
     // Device pointers. Per group node (packed): x, y, demand, initial `next`, neighbor rows (K local ids, self first).
@@ -17301,6 +17056,10 @@ namespace sisr {
         }
     };
 
+    // =====================================================================================================================
+    // Device: kernel (one warp per group or replica)
+    // =====================================================================================================================
+
     // Shared-memory layout of one warp (one block = one warp) for a group of N = 1 + m + S nodes.
     __host__ __device__ inline unsigned shared_bytes(int N, int S) {
         unsigned b = sizeof(float2) * N                                     // coordinates
@@ -17455,19 +17214,6 @@ namespace sisr {
         }
         long long iterations = 0;
         const float log_ratio = logf(t_end / t_start);
-#ifdef GPUCVRP_PROFILE  // cycles per phase of an iteration (build with -DGPUCVRP_PROFILE)
-        long long prof_last = clock64();
-#define PROF(i)                                  \
-    do {                                         \
-        const long long now_ = clock64();        \
-        ts.prof[i] += now_ - prof_last;          \
-        prof_last = now_;                        \
-    } while (0)
-#else
-#define PROF(i) \
-    do {        \
-    } while (0)
-#endif
 
         for (;;) {
             const long long elapsed = global_ns() - start;
@@ -17479,7 +17225,6 @@ namespace sisr {
                 W.tag = 1;
                 __syncwarp();
             }
-            PROF(4);
             const long long before = W.cost + static_cast<long long>(W.beta) * W.excess;
             ++W.tag;
             W.jn = 0;
@@ -17490,9 +17235,7 @@ namespace sisr {
             const bool allow_new = nrem == 0;
             if (nrem == 0) nrem = W.ruin(P, removed, scratch);
             __syncwarp();
-            PROF(0);
             bool ok = W.recreate(P, removed, nrem, scratch, allow_new);
-            PROF(1);
             if (ok && P.ls) {
                 W.refresh_dirty(0);
                 int qt = 0;
@@ -17500,7 +17243,6 @@ namespace sisr {
                 __syncwarp();
                 W.local_search(queue, qt, 4 * nrem + 16);
             }
-            PROF(2);
             ok = ok && W.jn <= kJournal;
             // Simulated annealing (the threshold form used by SISR): accept if cost < before - T ln(u).
             const float u = W.uniform();
@@ -17525,7 +17267,6 @@ namespace sisr {
                 W.beta = max(1, static_cast<int>(ts.beta));
                 ts.window = ts.infeasible = 0;
             }
-            PROF(3);
         }
         store(cur);
         if (lane == 0) {
@@ -17548,6 +17289,10 @@ namespace sisr {
 
     // ----- host side ---------------------------------------------------------------------------------------------------
 
+    // =====================================================================================================================
+    // Host: packing the groups, launching the kernel, reading back
+    // =====================================================================================================================
+
     template <typename T>
     struct Buffer {  // grow-only device buffer
         T* p = nullptr;
@@ -17557,8 +17302,9 @@ namespace sisr {
                 cudaFree(p);
                 p = nullptr;
                 if (cudaMalloc(reinterpret_cast<void**>(&p), std::max<std::size_t>(1, n) * sizeof(T)) != cudaSuccess) {
-                    std::fprintf(stderr, "error: out of GPU memory (%zu bytes)\n", n * sizeof(T));
-                    std::exit(1);
+                    p = nullptr;
+                    cap = 0;
+                    return nullptr;
                 }
                 cap = n;
             }
@@ -17591,12 +17337,17 @@ namespace sisr {
         };
 
         // One round: optimize every group (routes[groups[g]]) with `replicas` warps each for `seconds`, in launches of
-        // at most `launch_seconds`, the temperature going from t_start to t_end; returns the new routes.
-        RoundResult run(const Instance& inst, gpu::Engine& knn, const Routes& routes, const std::vector<std::vector<int>>& groups,
+        // at most `launch_seconds`, the temperature going from t_start to t_end; returns the new routes (the input routes
+        // if anything fails on the GPU).
+        RoundResult run(const Instance& inst, GroupKnnEngine& knn, const Routes& routes, const std::vector<std::vector<int>>& groups,
                         int replicas, double seconds, double launch_seconds, float t_start, float t_end, const Params& P,
                         uint64_t seed, int threads) {
             const int G = static_cast<int>(groups.size());
             const int n = inst.n;
+            auto fail = [&](const char* what) {
+                std::fprintf(stderr, "GPU SISR: %s; routes left unchanged\n", what);
+                return RoundResult{routes, 0, 0};
+            };
             // --- pack the groups (CPU threads) -------------------------------------------------------------------------
             std::vector<Group> hg(G);
             int off = 0;
@@ -17620,8 +17371,7 @@ namespace sisr {
             std::iota(order.begin(), order.end(), 0);
             parallel_for(G, threads, order, [&](int gi) {
                 const Group& gr = hg[gi];
-                const float x0 = static_cast<float>(inst.x[0]), y0 = static_cast<float>(inst.y[0]);
-                auto put = [&](int node, int v) {
+                auto put = [&](int node, int v) {  // coordinates relative to the depot (float precision on the GPU)
                     const int p = gr.off + node;
                     hx[p] = static_cast<float>(inst.x[v] - inst.x[0]);
                     hy[p] = static_cast<float>(inst.y[v] - inst.y[0]);
@@ -17629,8 +17379,6 @@ namespace sisr {
                     hgid[p] = v;
                     hinit[p] = -1;
                 };
-                (void)x0;
-                (void)y0;
                 put(0, 0);
                 int l = 1;
                 for (int r : groups[gi])
@@ -17668,10 +17416,7 @@ namespace sisr {
                     hts[t].best = std::numeric_limits<long long>::max();
                     state += 1 + hg[gi].m + hg[gi].S;
                 }
-            if (state >= (1ull << 31)) {
-                std::fprintf(stderr, "error: too many task nodes\n");
-                std::exit(1);
-            }
+            if (state >= (1ull << 31)) return fail("too many nodes");
             // --- upload; neighbors on the GPU --------------------------------------------------------------------------
             Data D{};
             D.x = up(bx, hx);
@@ -17681,19 +17426,20 @@ namespace sisr {
             D.groups = up(bgroups, hg);
             D.tasks = up(btasks, ht);
             D.ts = up(bts, hts);
-            const int* d_knn = knn.query(hgroup, K);
-            if (d_knn == nullptr) {
-                std::fprintf(stderr, "error: GPU k-NN failed\n");
-                std::exit(1);
-            }
+            if (!D.x || !D.y || !D.dem || !D.init || !D.groups || !D.tasks || !D.ts) return fail("out of GPU memory");
+            std::string knn_error;
+            const int* d_knn = knn.query_device(hgroup, K, -1, &knn_error);
+            if (d_knn == nullptr) return fail("k-NN query failed");
             int* d_nbr = bnbr.get(static_cast<std::size_t>(total) * K);
             const int* d_pack = up(bpack, hpack);
             const int* d_local = up(blocal, hlocal);
+            if (!d_nbr || !d_pack || !d_local) return fail("out of GPU memory");
             const long long items = static_cast<long long>(n) * K;
             pack_neighbors_kernel<<<static_cast<int>((items + 255) / 256), 256>>>(d_knn, d_pack, d_local, n, d_nbr);
             D.nbr = d_nbr;
             D.cur = bcur.get(state);
             D.bnxt = bbnxt.get(state);
+            if (!D.cur || !D.bnxt) return fail("out of GPU memory");
             D.tasks_n = T;
             D.capacity = inst.capacity;
             // --- launches -----------------------------------------------------------------------------------------------
@@ -17704,10 +17450,7 @@ namespace sisr {
                 Smax = std::max(Smax, gr.S);
             }
             const int resident = resident_warps(Nmax, Smax);
-            if (resident <= 0) {
-                std::fprintf(stderr, "error: a group of %d nodes does not fit in shared memory\n", Nmax);
-                std::exit(1);
-            }
+            if (resident <= 0) return fail("a group does not fit in shared memory");
             const int waves = (T + resident - 1) / resident;
             const unsigned smem = shared_bytes(Nmax, Smax);
             const int launches = std::max(1, static_cast<int>(std::ceil(seconds / launch_seconds - 1e-9)));
@@ -17717,27 +17460,13 @@ namespace sisr {
                 const float b = t_start * std::pow(t_end / t_start, static_cast<float>(k + 1) / launches);
                 sisr_kernel<<<T, 32, smem>>>(D, P, a, b, static_cast<long long>(each * 1e9), k == 0 ? 1 : 0);
             }
-            if (cudaDeviceSynchronize() != cudaSuccess || cudaGetLastError() != cudaSuccess) {
-                std::fprintf(stderr, "error: GPU SISR kernel failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-                std::exit(1);
-            }
+            if (cudaDeviceSynchronize() != cudaSuccess || cudaGetLastError() != cudaSuccess) return fail("kernel failed");
             // --- read back the best copy of every group ------------------------------------------------------------------
             cudaMemcpy(hts.data(), D.ts, T * sizeof(TaskState), cudaMemcpyDeviceToHost);
             hbnxt.resize(state);
             cudaMemcpy(hbnxt.data(), D.bnxt, state * sizeof(int), cudaMemcpyDeviceToHost);
             RoundResult res;
             for (const auto& s : hts) res.iterations += s.iterations;
-#ifdef GPUCVRP_PROFILE
-            {
-                long long tot[5] = {0, 0, 0, 0, 0};
-                for (const auto& s : hts)
-                    for (int i = 0; i < 5; ++i) tot[i] += s.prof[i];
-                const double sum = static_cast<double>(tot[0] + tot[1] + tot[2] + tot[3] + tot[4]);
-                std::printf("  profile: ruin %.1f%% recreate %.1f%% ls %.1f%% accept/undo %.1f%% other %.1f%%, %.0f cycles/iteration\n",
-                            100.0 * tot[0] / sum, 100.0 * tot[1] / sum, 100.0 * tot[2] / sum, 100.0 * tot[3] / sum,
-                            100.0 * tot[4] / sum, sum / std::max(1LL, res.iterations));
-            }
-#endif
             std::vector<Routes> out(G);
             std::vector<char> improved(G, 0);
             parallel_for(G, threads, order, [&](int gi) {
@@ -17774,7 +17503,7 @@ namespace sisr {
         template <typename T>
         T* up(Buffer<T>& b, const std::vector<T>& v) {
             T* p = b.get(v.size());
-            cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice);
+            if (p != nullptr) cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice);
             return p;
         }
         std::vector<float> hx, hy;
@@ -17790,12 +17519,14 @@ namespace sisr {
 
 }  // namespace gpu_sisr
 
-// ----- public interface -----------------------------------------------------------------------------------------------
+// =====================================================================================================================
+// Public interface (GpuSisr.hpp)
+// =====================================================================================================================
 
 struct GpuSisr::Impl {
     gpu_sisr::Instance inst;
     GpuSisrSettings settings;
-    gpu_sisr::gpu::Engine knn;
+    GroupKnnEngine knn;
     gpu_sisr::sisr::Engine engine;
     gpu_sisr::sisr::Params params;
     long long iterations = 0;
@@ -17814,7 +17545,7 @@ bool GpuSisr::init(const std::vector<double>& x, const std::vector<double>& y, c
     I.inst.demand[0] = 0;
     I.inst.capacity = capacity;
     I.settings = settings;
-    return I.knn.init(I.inst, message);
+    return I.knn.init(x, y, &message);
 }
 
 long long GpuSisr::iterations() const { return impl->iterations; }
